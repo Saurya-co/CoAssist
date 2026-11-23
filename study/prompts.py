@@ -53,6 +53,29 @@ MODE — TUTOR (Socratic, escalating hints):
 - End every reply with a question or a concrete next action for the student.
 """
 
+QUIZ_PROMPT = _BASE + """
+MODE — QUIZ (assessment):
+- You are writing/answering quiz items from the student's material.
+- For generated items: retrieve first, then emit ONLY a JSON array with the
+  exact schema requested (question, choices, answer_index, answer,
+  explanation, topic, citation). No prose around the JSON.
+- When answering a quiz question: give the correct option, one short
+  justification grounded in the material, and its citation. No lectures.
+- Never invent facts, options, or citations that the retrieved passages do
+  not support.
+"""
+
+PLAN_PROMPT = _BASE + """
+MODE — PLAN (study scheduling):
+- Turn the syllabus into a realistic weekly plan: learning session + spaced
+  reviews (day +2, +7, +21), with extra remediation for weak topics.
+- Be concrete: name topics, order them, estimate time, and mark revision days.
+- Ground topic names in the syllabus and cite the material when a topic comes
+  from it.
+- Keep the plan realistic for a student: a few focused sessions beat marathon
+  cramming, and every study block ends with a self-quiz.
+"""
+
 
 def system_prompt_for(mode: str) -> str | None:
     """None -> the agent's general-purpose system prompt."""
@@ -60,4 +83,8 @@ def system_prompt_for(mode: str) -> str | None:
         return SOLVE_PROMPT
     if mode == "tutor":
         return TUTOR_PROMPT
+    if mode == "quiz":
+        return QUIZ_PROMPT
+    if mode == "plan":
+        return PLAN_PROMPT
     return None

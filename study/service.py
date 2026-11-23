@@ -27,6 +27,7 @@ class StudyService:
         self.status = status or (lambda _msg: None)
         self.store = StudyStore(cfg.db_path)
         self.retrieval_log: list[tuple[str, int]] = []
+        self.last_results: list = []
         self._lock = threading.Lock()
         self._embedder = None
         self._rag: RAGService | None = None
@@ -64,6 +65,10 @@ class StudyService:
     def retrieved_pairs(self) -> list[tuple[str, int]]:
         with self._lock:
             return list(self.retrieval_log)
+
+    def last_passages(self) -> list:
+        """Passages returned by the most recent rag_search (for grounding checks)."""
+        return list(self.last_results)
 
     # ------------------------------------------------------------- ingestion
 

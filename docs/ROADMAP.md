@@ -65,14 +65,35 @@ Every milestone ends **runnable**. No milestone depends on paid services.
 - [x] Live: ingested a 7-page PDF; solve answer cited the correct page; tutor gave a
       level-1 hint ending with a question
 
-## M4 — EE depth + quiz
+## M4 — EE depth + quiz ✅ (2026-11-23)
 
-- [ ] `phasor_tool` (impedance, complex power, power factor), circuit solver helpers
-- [ ] `plotter` (matplotlib): waveforms, Bode, phasor diagrams
-- [ ] Optional `circuit_sim` (PySpice/ngspice) numerical cross-check
-- [ ] `quiz` mode: generation from your material, SM-2 spaced repetition, weak-topic targeting
-- [ ] `plan` mode: syllabus → weekly schedule, adapts to quiz performance
-- [ ] Student profile in SQLite (weak topics, progress)
+- [x] `phasor_tool`: phasor conversion, series/parallel RLC impedance, complex power
+      (P/Q/S), power-factor correction, resonance (f0, Q, bandwidth), decibels,
+      balanced three-phase (star/delta) relations
+- [x] `circuit_tool`: voltage/current dividers, Thevenin & Norton equivalents and
+      load response, source transformation, RC step response and charge time,
+      exact nodal analysis of a resistive network (SymPy), Thevenin equivalent of a
+      network (cross-checked against nodal + open-circuit/short-circuit),
+      superposition
+- [x] `circuit_sim`: self-contained RK4 transient simulator — series RC/RL/RLC step
+      responses and RC steady-state gain/phase. Every run reports the error against
+      the closed-form solution, so the simulator is a *numerical cross-check*, not a
+      second source of truth (DECISIONS #011)
+- [x] `plotter`: PNG figures via matplotlib (Agg) — periodic waveforms (sine, square,
+      triangle, damped, rectified, three-phase), Bode magnitude/phase (RC low/high-pass,
+      RLC impedance), phasor diagrams; saved under `workspace/plots/`
+- [x] Student profile in SQLite (`data/study.db`): per-topic mastery (EMA, 0.3),
+      quiz items + attempts, SM-2 scheduling state, weak-topic ranking, plan entries
+- [x] `quiz` mode: model-generated MCQs grounded in retrieved passages (citation
+      required), robust JSON parsing, interactive grading, SM-2 spaced repetition,
+      weak-topic targeting via `/quiz stats` and `/profile`
+- [x] `plan` mode: syllabus (txt/md/pdf) → ordered topics → spaced weekly schedule
+      (learn + reviews at +2/+7/+21 days), re-planned for weak topics (`/plan adapt`)
+- [x] CLI: `/quiz <topic>`, `/quiz stats`, `/plan <file>`, `/plan show|adapt`,
+      `/profile`; EE tools registered in the shared tool registry
+- [x] Smoke tests: `uv run python eval/smoke_m4.py` (104 checks, offline — no API key)
+- [x] Live: quiz generated + graded from an ingested PDF (SM-2 intervals updated,
+      mastery tracked); 6-topic syllabus → 24-session plan, re-adapted for weak topics
 
 ## M5 — Eval + tuning
 

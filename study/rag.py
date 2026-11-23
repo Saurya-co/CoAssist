@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from core.tools.registry import ToolSpec
 
@@ -18,9 +18,11 @@ class RAGService:
     embedder: object
     top_k: int = 4
     candidate_k: int = 12
+    last_results: list[StoredChunk] = field(default_factory=list)
 
     def search(self, query: str, top_k: int | None = None) -> list[StoredChunk]:
         if not query.strip() or self.store.chunk_count() == 0:
+            self.last_results = []
             return []
         k = max(1, min(top_k or self.top_k, 8))
         query_vec = None
@@ -34,7 +36,9 @@ class RAGService:
                 query_vec = self.embedder.embed([query])[0]  # type: ignore[attr-defined]
             except Exception:  # noqa: BLE001 - embedding failure must not kill search
                 query_vec = None
-        return self.store.hybrid(query, query_vec, k, self.candidate_k)
+        results = self.store.hybrid(query, query_vec, k, self.candidate_k)
+        self.last_results = results
+        return results
 
 
 def format_results(results: list[StoredChunk]) -> str:
@@ -87,6 +91,10 @@ def make_rag_tool(service, retrieval_log: list[tuple[str, int]], lock) -> ToolSp
             return f"ERROR in rag_search: {type(exc).__name__}: {exc}"
         if not results:
             return format_results([])
+        try:
+            service.last_results = results
+        except Exception:  # noqa: BLE001 - doubles without the attribute are fine
+            pass
         with lock:
             for r in results:
                 pair = (r.doc, r.page)

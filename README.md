@@ -9,9 +9,7 @@ Efficiency is measured in **quota, tokens, and latency** — not dollars.
 
 ## Status
 
-🚧 **M3 complete** — study companion: local PDF ingestion, hybrid RAG with
-mandatory page citations, Socratic `tutor` and worked `solve` modes. See
-[docs/ROADMAP.md](docs/ROADMAP.md) for what's next.
+✅ **M4 complete** (2026-11-24) — EE tools (phasor, circuits, plots), quiz mode, plan mode. 🚧 **M5 in progress** — eval suite, regression gate, tuning.
 
 ## Quickstart
 
@@ -36,10 +34,23 @@ uv run python -m study.ingest "C:\books\circuits.pdf"
 
 (`uv run agentic` also works on machines without Smart App Control.)
 
-In the CLI: `/ingest <pdf>` (also `/docs`, `/reindex`), `/mode solve|tutor`,
+In the CLI: `/ingest <pdf>` (also `/docs`, `/reindex`), `/mode solve|tutor|quiz|plan`,
+`/quiz <topic>`, `/quiz stats`, `/plan <file>`, `/plan show|adapt`, `/profile`,
 `/cost` (session efficiency: tokens, latency, cache hit rate, $0),
 `/status` (quota ledger + study state), `/keys`, `/model`, `/tools`, `/help`,
 `/exit`.
+
+## EE toolchain
+
+The agent never does circuit arithmetic by hand — four typed tools compute every
+number and the model explains the result:
+
+| Tool | Does |
+|---|---|
+| `phasor_tool` | phasors, RLC impedance, complex power, PF correction, resonance, dB, three-phase |
+| `circuit_tool` | dividers, Thevenin/Norton, RC step, exact SymPy nodal solve, superposition |
+| `circuit_sim` | RK4 transient simulation (RC/RL/RLC) reporting the error vs. the closed form |
+| `plotter` | PNG waveforms, Bode diagrams, phasor diagrams → `workspace/plots/` |
 
 ## Study companion
 
@@ -50,6 +61,10 @@ In the CLI: `/ingest <pdf>` (also `/docs`, `/reindex`), `/mode solve|tutor`,
   every citation against what was actually retrieved and escalates once on failure.
 - `/mode solve` gives verified worked solutions; `/mode tutor` is Socratic with
   escalating hints. `/mode general` returns to normal assistant behavior.
+- `/quiz <topic>` generates multiple-choice questions grounded in your PDFs, grades
+  you interactively, and schedules the next review with **SM-2** spaced repetition.
+- `/plan <syllabus.txt>` turns a syllabus into a spaced weekly schedule;
+  `/plan adapt` re-plans around the topics you are weakest at (`/profile`).
 - Only the top-k (default 4) relevant passages are ever sent to an API. Original
   PDFs never leave the machine.
 
@@ -79,8 +94,8 @@ agentic_ai/
 ├── config.yaml            # providers, models, quotas, budgets, $0 guard
 ├── .env.example           # key names only, never real keys
 ├── core/                  # config, providers/, scheduler, agent loop, tools/, memory
-├── study/                 # PDF ingestion, hybrid RAG, citations, tutor/solve modes
-├── ee/                    # circuit solver, phasors, units, plots (M4)
+├── study/                 # PDF ingestion, hybrid RAG, citations, tutor/solve/quiz/plan
+├── ee/                    # phasor, circuit analysis, RK4 simulator, matplotlib plots
 ├── cli/                   # rich terminal interface
 ├── eval/                  # smoke tests + benchmark suite (M5)
 ├── data/                  # local SQLite (memory, quotas, cache) — gitignored
@@ -89,4 +104,4 @@ agentic_ai/
 
 ## License
 
-Open source (license file to be added before first public release).
+MIT — see [LICENSE](LICENSE).

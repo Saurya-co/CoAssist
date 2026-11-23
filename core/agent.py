@@ -252,6 +252,7 @@ class Agent:
         model_by_provider: dict[str, str] | None = None,
         verify: Callable[[str], tuple[bool, str]] | None = None,
         system_prompt: str | None = None,
+        use_cache: bool = True,
     ) -> AgentResult:
         model_by_provider = model_by_provider or {}
         effective_prompt = system_prompt or self.system_prompt
@@ -263,7 +264,7 @@ class Agent:
         cache_key = exact_key(effective_prompt, history) if self.cache else None
 
         # 1) cache lookup — a hit costs zero API calls
-        if self.cache is not None and cache_key is not None:
+        if use_cache and self.cache is not None and cache_key is not None:
             hit = self.cache.exact_get(cache_key)
             if hit is None and is_fresh:
                 hit = self.cache.semantic_get(user_text)
@@ -311,7 +312,8 @@ class Agent:
 
         # 4) cache only trustworthy answers
         if (
-            self.cache is not None
+            use_cache
+            and self.cache is not None
             and cache_key is not None
             and not result.budget_exhausted
             and verified is not False

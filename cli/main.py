@@ -1,6 +1,7 @@
-"""Agentic AI CLI — M3: study RAG, tutor/solve modes, citations.
+"""Agentic AI CLI — M4: EE tools, study RAG, tutor/solve/quiz/plan modes.
 
-Commands: /ingest /docs /mode /cost /tools /keys /model /status /clear /help
+Commands: /ingest /docs /mode /quiz /plan /profile /cost /tools /keys /model
+/status /clear /help
 """
 
 from __future__ import annotations
@@ -35,18 +36,27 @@ from core.providers import (
 from core.quota import QuotaLedger
 from core.scheduler import Scheduler
 from core.tools import build_default_registry
+from ee import CIRCUIT_SPEC, PHASOR_SPEC, PLOTTER_SPEC, SIM_SPEC
 from study import StudyError, StudyService
 from study.citations import verify_citations
+from study.planner import adapt_schedule, build_schedule, parse_syllabus
 from study.prompts import system_prompt_for
+from study.profile import StudentProfile
+from study.quiz import QuizManager, ground_item, parse_quiz_json
 
 console = Console()
 
 HELP = """\
-[bold]/mode[/]            show study mode (general | solve | tutor)
-[bold]/mode <name>[/]     switch mode — solve/tutor ground answers in your PDFs
+[bold]/mode[/]            show study mode (general | solve | tutor | quiz | plan)
+[bold]/mode <name>[/]     switch mode — study modes ground answers in your PDFs
 [bold]/ingest <pdf>[/]    add a textbook PDF to the local study library (--force re-ingest)
 [bold]/docs[/]            list ingested documents
 [bold]/reindex[/]         re-embed all chunks (after changing embedding model)
+[bold]/quiz <topic>[/]    generate + run a quiz from your material (SM-2 spaced repetition)
+[bold]/quiz stats[/]      quiz statistics (items, attempts, accuracy, due)
+[bold]/plan <file>[/]     build a study schedule from a syllabus file
+[bold]/plan show|adapt[/] show the current plan / re-plan for weak topics
+[bold]/profile[/]         topic mastery, weak topics, progress
 [bold]/cost[/]            session efficiency report (tokens, latency, cache, $0)
 [bold]/tools[/]           list registered tools
 [bold]/keys[/]            show provider key status + signup links
@@ -81,8 +91,11 @@ class ChatApp:
 
         self.mode = "general"
         self.study = StudyService(self.config.study_cfg, status=self._study_status)
+        self.profile = StudentProfile(self.config.study_cfg.db_path)
         self.registry = build_default_registry(
-            self.config.workspace, rag_tool=self.study.tool()
+            self.config.workspace,
+            rag_tool=self.study.tool(),
+            extra_tools=[PHASOR_SPEC, CIRCUIT_SPEC, SIM_SPEC, PLOTTER_SPEC],
         )
         self._stream_open = False
         self.agent = Agent(
@@ -152,7 +165,7 @@ class ChatApp:
             subtitle = "[yellow]no API keys configured — run /keys for onboarding[/]"
         console.print(
             Panel(
-                "[bold]Agentic AI[/] [dim]M3 — study RAG + tutor/solve[/]\n" + subtitle,
+                "[bold]Agentic AI[/] [dim]M4 — EE tools + study RAG/quiz/plan[/]\n" + subtitle,
                 border_style="cyan",
             )
         )
@@ -177,14 +190,15 @@ class ChatApp:
     def set_mode(self, arg: str | None) -> None:
         if not arg:
             console.print(
-                f"mode: [bold]{self.mode}[/]   [dim](general | solve | tutor)[/]"
+                f"mode: [bold]{self.mode}[/]   "
+                "[dim](general | solve | tutor | quiz | plan)[/]"
             )
             return
         mode = arg.lower().strip()
         if mode in ("general", "chat", "off"):
             mode = "general"
-        if mode not in ("general", "solve", "tutor"):
-            console.print("[yellow]usage: /mode general|solve|tutor[/]")
+        if mode not in ("general", "solve", "tutor", "quiz", "plan"):
+            console.print("[yellow]usage: /mode general|solve|tutor|quiz|plan[/]")
             return
         self.mode = mode
         if mode != "general" and self.study.stats()["documents"] == 0:
@@ -278,6 +292,204 @@ class ChatApp:
             console.print(f"[red]{exc}[/]")
             return
         console.print(f"[green]Reindexed {count} chunks.[/]")
+
+    # ------------------------------------------------------------- quiz/plan
+
+    def show_profile(self) -> None:
+        topics = self.profile.topics()
+        stats = self.profile.quiz_stats()
+        table = Table(title="Student profile", border_style="cyan")
+        table.add_column("Topic")
+        table.add_column("Mastery")
+        table.add_column("Attempts")
+        table.add_column("Correct")
+        table.add_column("Last seen")
+        if not topics:
+            console.print(
+                "[yellow]No topic history yet — run /quiz <topic> to start.[/]"
+            )
+        for topic in topics:
+            bar_len = int(round(topic["mastery"] * 20))
+            bar = "[green]" + "█" * bar_len + "[/]" + "[dim]" + "░" * (20 - bar_len) + "[/]"
+            last = time.strftime("%Y-%m-%d", time.localtime(topic["last_seen"])) if topic["last_seen"] else "—"
+            table.add_row(
+                topic["topic"], bar, str(topic["attempts"]), str(topic["correct"]), last
+            )
+        if topics:
+            console.print(table)
+        weak = self.profile.weak_topics(limit=5)
+        console.print(
+            "weak topics: "
+            + (", ".join(f"{w['topic']} ({w['mastery']:.0%})" for w in weak) if weak else "none yet")
+        )
+        console.print(
+            f"quiz: {stats['items']} items · {stats['attempts']} attempts · "
+            f"accuracy {stats['accuracy'] if stats['accuracy'] is not None else '—'} · "
+            f"{stats['due_now']} due now"
+        )
+
+    def generate_quiz_items(self, topic: str, count: int = 5) -> list:
+        manager = QuizManager(self.profile, self.study)
+        self.study.reset_retrieval()
+        prompt = manager.build_prompt(topic, count)
+        try:
+            result = self.agent.run(
+                self.history,
+                prompt,
+                model_by_provider=self.model_overrides,
+                system_prompt=system_prompt_for("quiz"),
+                use_cache=False,
+            )
+        except ProviderError as exc:
+            console.print(f"[red]{exc}[/]")
+            return []
+        raw = parse_quiz_json(result.text)
+        if not raw:
+            console.print(
+                "[red]The model did not return usable quiz JSON — try a different topic.[/]"
+            )
+            return []
+        passages = [getattr(p, "text", str(p)) for p in self.study.last_passages()]
+        grounded, rejected = [], 0
+        for item in raw:
+            ok, _why = ground_item(item, passages)
+            if ok:
+                grounded.append(item)
+            else:
+                rejected += 1
+        if rejected:
+            console.print(
+                f"[dim]{rejected} item(s) dropped — answer not grounded in the retrieved passages.[/]"
+            )
+        if not grounded:
+            return []
+        ids = manager.store_items(grounded, topic, source="generated")
+        return [self.profile.get_item(i) for i in ids if i]
+
+    def run_quiz(self, arg: str) -> None:
+        arg = arg.strip()
+        if arg.lower() == "stats":
+            stats = self.profile.quiz_stats()
+            console.print(
+                f"quiz: {stats['items']} items · {stats['attempts']} attempts · "
+                f"correct {stats['correct']} · accuracy "
+                f"{stats['accuracy'] if stats['accuracy'] is not None else '—'} · "
+                f"{stats['due_now']} due now"
+            )
+            self.show_profile()
+            return
+
+        manager = QuizManager(self.profile, self.study)
+        topic = "" if arg.lower() == "due" else arg
+        items = self.profile.due_items(limit=5, topic=topic or None)
+        if not items:
+            if not topic:
+                console.print(
+                    "[yellow]No quiz items due. Use /quiz <topic> to generate items "
+                    "from your material.[/]"
+                )
+                return
+            console.print(f"[dim]Generating a quiz on '{topic}' from your material...[/]")
+            items = self.generate_quiz_items(topic, count=5)
+            if not items:
+                console.print("[red]Could not build grounded quiz items for that topic.[/]")
+                return
+        correct_count = 0
+        for item in items:
+            console.print(f"\n[bold cyan]Q:[/] {item.question}")
+            for i, choice in enumerate(item.choices):
+                console.print(f"  [bold]{chr(65 + i)})[/] {choice}")
+            try:
+                response = console.input("[bold]answer[/] ").strip()
+            except (KeyboardInterrupt, EOFError):
+                break
+            correct, reason, updated = manager.record(item, response)
+            correct_count += int(correct)
+            mark = "[green]correct[/]" if correct else "[red]incorrect[/]"
+            console.print(f"{mark} ({reason})")
+            if item.explanation:
+                console.print(f"[dim]why: {item.explanation}[/]")
+            if item.citation:
+                console.print(f"[dim]{item.citation}[/]")
+            console.print(
+                f"[dim]next review in {updated.interval_days:g} day(s) · "
+                f"topic mastery {self.profile.mastery(item.topic):.0%}[/]"
+            )
+        console.print(f"\n[bold]score:[/] {correct_count}/{len(items)}")
+
+    def show_plan(self, entries: list[dict]) -> None:
+        table = Table(title="Study plan", border_style="cyan")
+        table.add_column("Week")
+        table.add_column("Day")
+        table.add_column("Topic")
+        table.add_column("Focus")
+        table.add_column("Due")
+        for entry in entries:
+            table.add_row(
+                str(entry["week"]),
+                str(entry["day_offset"]),
+                entry["topic"],
+                entry["focus"],
+                entry["due_date"],
+            )
+        console.print(table)
+
+    def run_plan(self, arg: str) -> None:
+        arg = arg.strip()
+        if not arg or arg.lower() == "show":
+            entries = self.profile.load_plan()
+            if not entries:
+                console.print(
+                    "[yellow]No plan yet — use /plan <syllabus-file> (txt, md or pdf).[/]"
+                )
+                return
+            self.show_plan(entries)
+            return
+        if arg.lower() == "adapt":
+            entries = self.profile.load_plan()
+            if not entries:
+                console.print("[yellow]No plan yet — use /plan <syllabus-file> first.[/]")
+                return
+            weak = [t["topic"] for t in self.profile.weak_topics(limit=5)]
+            adapted = adapt_schedule(entries, weak)
+            self.profile.save_plan([e.as_dict() for e in adapted])
+            console.print(
+                f"[green]Plan re-adapted[/] for {len(weak)} weak topic(s): "
+                + (", ".join(weak) if weak else "none")
+            )
+            self.show_plan(self.profile.load_plan())
+            return
+
+        path = Path(arg).expanduser()
+        if not path.exists():
+            console.print(f"[red]file not found: {path}[/]")
+            return
+        try:
+            if path.suffix.lower() == ".pdf":
+                from study.ingest import extract_pdf
+
+                pages, _title, _count = extract_pdf(path, 20)
+                text = "\n".join(pages)
+            else:
+                text = path.read_text(encoding="utf-8", errors="replace")
+        except StudyError as exc:
+            console.print(f"[red]{exc}[/]")
+            return
+        except OSError as exc:
+            console.print(f"[red]cannot read syllabus: {exc}[/]")
+            return
+        topics = parse_syllabus(text)
+        if not topics:
+            console.print("[red]Could not find any topics in that syllabus.[/]")
+            return
+        weak = [t["topic"] for t in self.profile.weak_topics(limit=5)]
+        schedule = build_schedule(topics, weak_topics=weak)
+        self.profile.save_plan([e.as_dict() for e in schedule])
+        console.print(
+            f"[green]Plan built[/] from {len(topics)} topic(s), {len(schedule)} session(s)."
+            + (f" Weak topics boosted: {', '.join(weak)}." if weak else "")
+        )
+        self.show_plan(self.profile.load_plan())
 
     def show_keys(self) -> None:
         table = Table(title="Provider keys", border_style="cyan")
@@ -499,6 +711,12 @@ class ChatApp:
                     self.ingest(arg)
                 elif command == "reindex":
                     self.reindex()
+                elif command == "quiz":
+                    self.run_quiz(arg)
+                elif command == "plan":
+                    self.run_plan(arg)
+                elif command == "profile":
+                    self.show_profile()
                 elif command == "model":
                     self.show_models(arg or None)
                 elif command == "clear":
@@ -513,6 +731,7 @@ class ChatApp:
         self.ledger.close()
         self.cache.close()
         self.study.close()
+        self.profile.close()
         for p in self.providers.values():
             p.close()
         console.print("[dim]bye[/]")

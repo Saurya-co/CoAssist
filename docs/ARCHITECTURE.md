@@ -18,8 +18,8 @@
 │  QUOTA SCHEDULER   │   │         TOOL REGISTRY             │
 │  capability match  │   │  sympy_solver · unit_check (pint) │
 │  quota ledger      │   │  python_exec (sandboxed) · files  │
-│  cooldowns/failover│   │  phasor_tool · plotter · rag_search│
-│  latency history   │   │  web_search (later) · circuit_sim │
+│  cooldowns/failover│   │  phasor_tool · circuit_tool       │
+│  latency history   │   │  circuit_sim · plotter · rag_search│
 └───────┬────────────┘   └───────────────────────────────────┘
         │
 ┌───────▼─────────────────────────────────────────────────────┐
@@ -32,7 +32,14 @@
 │  STUDY SUBSYSTEM                                            │
 │  ingest (PDF→chunks→local embeddings→sqlite-vec)            │
 │  tutor (Socratic) · solve (verified worked solutions)       │
-│  quiz (SM-2 spaced repetition) · plan (syllabus→schedule)   │
+│  quiz (grounded MCQ + SM-2) · plan (syllabus→schedule)      │
+│  profile (mastery, weak topics, progress)                   │
+└─────────────────────────────────────────────────────────────┘
+
+┌─────────────────────────────────────────────────────────────┐
+│  EE TOOLCHAIN                                               │
+│  phasor_tool (AC) · circuit_tool (DC, SymPy nodal)          │
+│  circuit_sim (RK4 + closed-form error) · plotter (PNG)      │
 └─────────────────────────────────────────────────────────────┘
 
 ┌─────────────────────────────────────────────────────────────┐
@@ -75,7 +82,60 @@ PDF → PyMuPDF page text → header/footer removal → page-exact chunks
 - **Modes** are system prompts (`study/prompts.py`) and are part of the exact-cache
   key, so general and study answers never collide.
 
-## What exists today (M3)
+## EE toolchain (implemented in M4)
+
+```
+question → phasor_tool / circuit_tool  (exact, closed-form, SymPy-backed)
+         → circuit_sim                  (RK4 ODE integration, error vs closed form)
+         → plotter                      (PNG: waveform / Bode / phasor)
+         → agent states the numbers it was given — it never computes them itself
+```
+
+- **`phasor_tool`** — AC steady state: phasor conversion, series/parallel RLC
+  impedance, complex power, PF correction, resonance (f0, Q, bandwidth), dB,
+  balanced three-phase.
+- **`circuit_tool`** — DC: dividers, Thevenin/Norton (including the equivalent of a
+  full network), RC step/charge time, exact nodal solve (SymPy; voltage sources
+  become branch-current unknowns, 1 nS leakage per node keeps the matrix
+  non-singular), superposition.
+- **`circuit_sim`** — transient integration with RK4 (RC, RL, series RLC) and RC
+  steady-state gain/phase. Each result carries `closed_form` and `max_abs_error`
+  so the numeric path can be checked against the analytic one (DECISIONS #011).
+- **`plotter`** — matplotlib on the Agg backend (no display needed): waveforms,
+  Bode, phasor diagrams written to `workspace/plots/`. Returns the path plus
+  numeric highlights (cut-off frequency, peak magnitude, …).
+
+All four are ordinary `ToolSpec`s registered into the same typed registry as the
+M1 tools, so they are schema-validated, sandboxed to the workspace, and subject
+to the same 4000-char result truncation. Handlers format results as compact
+indented text; long sample arrays are downsampled so summary metrics survive
+truncation.
+
+## Study loop (implemented in M4)
+
+```
+/quiz <topic> → rag_search (grounding passages)
+              → model emits MCQ JSON
+              → parse_quiz_json (robust: fenced blocks, stray prose, answer text)
+              → ground_item: each item must carry a citation to a retrieved page
+              → items stored in study.db
+              → student answers → grade → SM-2 interval/ease update
+                                 → topic mastery EMA (0.7·old + 0.3·correctness)
+
+/plan <syllabus> → parse_syllabus → ordered topics with weeks
+                 → build_schedule: learn session + reviews at +2/+7/+21 days
+                 → weak topics (from the profile) get +1/+3/+10 remediation
+                 → /plan adapt re-plans from the current profile
+```
+
+- **SM-2** is the classic algorithm: the new interval uses the *previous* ease
+  factor, ease is updated afterwards, and ease is floored at 1.3.
+- **Grounding is enforced**: an item whose citation does not match a retrieved
+  passage is rejected instead of being shown to the student.
+- **Profile and plan live in `data/study.db`** next to the study index, so one
+  local file holds library + progress.
+
+## What exists today (M4)
 
 | Component | File(s) | State |
 |---|---|---|
@@ -88,18 +148,23 @@ PDF → PyMuPDF page text → header/footer removal → page-exact chunks
 | Scheduler | `core/scheduler.py` | ✅ M2: capability filter, latency/quota/tier ranking, cooldowns, failover reporting, escalation target |
 | Quota ledger | `core/quota.py` | ✅ SQLite: RPM/24h counters, TTFT history, token usage, cooldowns, header rate state |
 | Cache | `core/cache.py` | ✅ Exact (input-state hash) + semantic (pluggable embedder, pure-Python default) |
-| Tool registry | `core/tools/registry.py` | ✅ Typed `ToolSpec`, JSON schemas, error-normalizing `execute()`, shared context injection |
+| Tool registry | `core/tools/registry.py` | ✅ Typed `ToolSpec`, JSON schemas, error-normalizing `execute()`, shared context injection, 4000-char result cap |
 | Tools | `core/tools/{sympy,unit,exec,files}_tool.py` | ✅ 4 tools, 12 actions — see ROADMAP M1 |
 | Agent loop | `core/agent.py` | ✅ Step budget, parallel tools, failover reporting, cache integration, verify-once escalation |
 | Memory | `core/memory.py` | ✅ SQLite persistence, windowed load, `_sanitize` for API-valid history |
-| CLI | `cli/main.py` | ✅ streaming chat, `/ingest` `/docs` `/reindex` `/mode` `/cost` `/tools` `/keys` `/model` `/status` `/clear` `/help` |
+| CLI | `cli/main.py` | ✅ streaming chat, `/ingest` `/docs` `/reindex` `/mode` `/quiz` `/plan` `/profile` `/cost` `/tools` `/keys` `/model` `/status` `/clear` `/help` |
 | PDF ingestion | `study/ingest.py`, `study/chunking.py` | ✅ PyMuPDF extraction, scanned-PDF detection, header/footer removal, de-hyphenation, section metadata, sha256 dedup/force |
 | Embeddings | `study/embeddings.py` | ✅ MiniLM CPU (384-d, lazy), pure-Python hashing fallback |
 | Study store | `study/store.py` | ✅ SQLite: documents/chunks, cosine KNN (sqlite-vec or brute force), FTS5 BM25, hybrid RRF, model-change guard + reindex |
 | RAG + citations | `study/rag.py`, `study/citations.py` | ✅ `rag_search` tool with page/section citations; provenance verifier |
-| Study modes | `study/prompts.py`, `study/service.py` | ✅ solve (worked + verified) and tutor (Socratic hints) system prompts; lazy study service |
-| EE tools | `ee/` | ⬜ M4 |
-| Eval suite | `eval/` | ⬜ M5 (smoke tests: `eval/smoke_m0.py`, `eval/smoke_m1.py`, `eval/smoke_m2.py`, `eval/smoke_m3.py`) |
+| Study modes | `study/prompts.py`, `study/service.py` | ✅ solve (worked + verified), tutor (Socratic hints), quiz, plan system prompts; lazy study service |
+| EE math | `ee/phasor.py`, `ee/circuits.py` | ✅ M4: AC steady state + DC circuit analysis (SymPy nodal, Thevenin/Norton, superposition) |
+| EE simulator | `ee/sim.py` | ✅ M4: RK4 transient simulator with closed-form cross-check (DECISIONS #011) |
+| Plotter | `ee/plotter.py` | ✅ M4: matplotlib Agg — waveform, Bode, phasor PNGs in `workspace/plots/` |
+| EE tool specs | `ee/tools.py` | ✅ M4: `phasor_tool`, `circuit_tool`, `circuit_sim`, `plotter` (22 actions total) |
+| Student profile | `study/profile.py` | ✅ M4: SQLite topics/mastery, SM-2 scheduling, quiz items/attempts, plan storage |
+| Quiz + plan | `study/quiz.py`, `study/planner.py` | ✅ M4: grounded MCQ generation/grading, syllabus parsing, spaced schedule + adaptation |
+| Eval suite | `eval/` | ⬜ M5 (smoke tests: `eval/smoke_m0.py` … `eval/smoke_m4.py` — 7/34/56/60/104 checks) |
 
 ## Key interfaces
 
@@ -137,3 +202,15 @@ All adapters raise typed errors (`RateLimitError` with `retry_after`, `AuthError
    semantic hits are limited to fresh single-turn answers that used no tools.
 6. **Study answers** must cite retrieved pages when retrieval happened; citations are
    verified for provenance before an answer is accepted (one escalation maximum).
+7. **EE numbers are computed, never narrated**: every impedance, power, node voltage
+   and transient sample returned to the model comes from `ee/` code. The model
+   explains the result but does not produce the arithmetic.
+8. **Simulation is a cross-check, not an oracle**: `circuit_sim` always reports the
+   error against the closed-form solution, so a disagreement is visible rather than
+   silently accepted (DECISIONS #011).
+9. **Quiz items must be grounded**: an item whose citation does not match a retrieved
+   passage is dropped before the student sees it — no ungrounded question is ever
+   graded or scheduled.
+10. **Student data stays local**: mastery, attempts, SM-2 state and the study plan
+    live in `data/study.db`; they are never sent to a provider except as the
+    student's own answer to a quiz question.

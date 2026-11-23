@@ -113,3 +113,51 @@ hallucinated.
 **Consequences:** Provenance is enforced; semantic correctness of the *choice*
 among retrieved pages still depends on the model (and on retrieval quality).
 **Status:** accepted (scope: M3).
+
+## 011 — Circuit simulation: self-contained RK4, not ngspice/PySpice (2026-11-24)
+
+**Context:** M4 planned `circuit_sim` as an "optional" numerical cross-check via
+PySpice/ngspice. ngspice is a native binary that must be installed separately and
+is not available (or installable) on every machine; PySpice adds a dependency
+chain for what is, at UG level, a small number of linear first-order/second-order
+ODEs. The project also has hard constraints: $0, all-OSS, one-command setup, and
+Python 3.14 compatibility (DECISIONS #002).
+
+**Decision:** implement the transient simulator directly in `ee/sim.py` as a
+fixed-step **RK4 integrator** over the state-space ODEs for series RC, series RL
+and series RLC step responses, plus the RC steady-state transfer function
+`H(jω) = 1/(1+jωRC)`. No native binaries, no extra dependencies.
+
+**Consequences:**
+- The simulator reports `closed_form` and `max_abs_error` for every run, so it
+  acts as a *numerical cross-check* of the analytic path rather than a second
+  source of truth (DECISIONS #006 stays intact).
+- Only linear RLC series circuits are covered. Non-linear devices, AC sweep and
+  `.cir` netlists are out of scope; if they are ever needed, an ngspice adapter
+  can be added behind the same `ToolSpec` interface without changing the agent.
+- `sympy` is already a dependency and is used for the exact nodal solver, so the
+  numeric and symbolic paths share one toolchain.
+**Status:** accepted.
+
+## 012 — Quiz scheduling: classic SM-2 + EMA mastery in one SQLite file (2026-11-24)
+
+**Context:** M4 needs spaced repetition and weak-topic targeting. Common
+alternatives: FSRS (better models but a large parameter fit and more state),
+Leitner boxes (simple but fixed intervals), or full Anki compatibility (import
+format lock-in).
+
+**Decision:** implement **classic SM-2** directly in `study/profile.py`:
+- The new interval is computed from the **previous** ease factor, then the ease
+  factor is updated and floored at **1.3** — matching the published algorithm
+  rather than the common off-by-one variant.
+- Topic mastery is an exponential moving average: `0.7·old + 0.3·correctness`,
+  which reacts to recent attempts without discarding history.
+- All state (topics, mastery, quiz items, attempts, SM-2 scheduling, plan) lives in
+  `data/study.db`, next to the study index, in one local file.
+
+**Consequences:**
+- Grading is deterministic and offline-testable; no model call is needed to
+  schedule the next review.
+- The profile is portable and inspectable with any SQLite client.
+- FSRS remains a possible future upgrade behind the same `StudentProfile` API.
+**Status:** accepted.
