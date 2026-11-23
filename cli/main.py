@@ -1,7 +1,6 @@
-"""Agentic AI CLI — M2: quota-aware agent chat with caching.
+"""Agentic AI CLI — M3: study RAG, tutor/solve modes, citations.
 
-Commands: /cost /tools /keys /model /status /clear /help /exit
-Study modes (tutor/solve/quiz/plan) arrive in M3–M4.
+Commands: /ingest /docs /mode /cost /tools /keys /model /status /clear /help
 """
 
 from __future__ import annotations
@@ -36,16 +35,24 @@ from core.providers import (
 from core.quota import QuotaLedger
 from core.scheduler import Scheduler
 from core.tools import build_default_registry
+from study import StudyError, StudyService
+from study.citations import verify_citations
+from study.prompts import system_prompt_for
 
 console = Console()
 
 HELP = """\
+[bold]/mode[/]            show study mode (general | solve | tutor)
+[bold]/mode <name>[/]     switch mode — solve/tutor ground answers in your PDFs
+[bold]/ingest <pdf>[/]    add a textbook PDF to the local study library (--force re-ingest)
+[bold]/docs[/]            list ingested documents
+[bold]/reindex[/]         re-embed all chunks (after changing embedding model)
 [bold]/cost[/]            session efficiency report (tokens, latency, cache, $0)
 [bold]/tools[/]           list registered tools
 [bold]/keys[/]            show provider key status + signup links
 [bold]/model[/]           list free models for the active provider
 [bold]/model <id>[/]      switch model (free models only)
-[bold]/status[/]          quota ledger + cooldowns + cache state
+[bold]/status[/]          quota ledger + cooldowns + cache + study state
 [bold]/clear[/]           reset conversation history (persisted)
 [bold]/help[/]            this help
 [bold]/exit[/]            quit (Ctrl+C also works)"""
@@ -72,7 +79,11 @@ class ChatApp:
         self.history = self.memory.recent(self.config.history_window)
         self.session_start = time.time()
 
-        self.registry = build_default_registry(self.config.workspace)
+        self.mode = "general"
+        self.study = StudyService(self.config.study_cfg, status=self._study_status)
+        self.registry = build_default_registry(
+            self.config.workspace, rag_tool=self.study.tool()
+        )
         self._stream_open = False
         self.agent = Agent(
             scheduler=self.scheduler,
@@ -114,6 +125,9 @@ class ChatApp:
         self._close_stream()
         console.print(f"[yellow]{message}[/]")
 
+    def _study_status(self, message: str) -> None:
+        console.print(f"[dim]· {message}[/]")
+
     # ------------------------------------------------------------------ helpers
 
     def active(self) -> Provider | None:
@@ -126,16 +140,19 @@ class ChatApp:
 
     def banner(self) -> None:
         active = self.scheduler.pick({"tools"})
+        study = self.study.stats()
+        mode = f"mode: [bold]{self.mode}[/] · study library: {study['documents']} docs / {study['chunks']} chunks"
         if active:
             subtitle = (
                 f"[green]active:[/] {active.name} · {self.model_for(active)}   "
-                f"[dim]$0 guard: {'OFF (paid allowed)' if self.config.allow_paid else 'ON'}[/]"
+                f"[dim]$0 guard: {'OFF (paid allowed)' if self.config.allow_paid else 'ON'}[/]\n"
+                f"[dim]{mode}[/]"
             )
         else:
             subtitle = "[yellow]no API keys configured — run /keys for onboarding[/]"
         console.print(
             Panel(
-                "[bold]Agentic AI[/] [dim]M2 — quota-aware agent + cache[/]\n" + subtitle,
+                "[bold]Agentic AI[/] [dim]M3 — study RAG + tutor/solve[/]\n" + subtitle,
                 border_style="cyan",
             )
         )
@@ -154,6 +171,113 @@ class ChatApp:
             table.add_row(spec.name, spec.description.split(".")[0] + ".")
         console.print(table)
         console.print(f"[dim]workspace: {self.config.workspace}[/]")
+
+    # ------------------------------------------------------------------ study
+
+    def set_mode(self, arg: str | None) -> None:
+        if not arg:
+            console.print(
+                f"mode: [bold]{self.mode}[/]   [dim](general | solve | tutor)[/]"
+            )
+            return
+        mode = arg.lower().strip()
+        if mode in ("general", "chat", "off"):
+            mode = "general"
+        if mode not in ("general", "solve", "tutor"):
+            console.print("[yellow]usage: /mode general|solve|tutor[/]")
+            return
+        self.mode = mode
+        if mode != "general" and self.study.stats()["documents"] == 0:
+            console.print(
+                "[yellow]No documents ingested yet — use /ingest <path-to-pdf> "
+                "for grounded, cited answers.[/]"
+            )
+        console.print(f"[green]mode → {mode}[/]")
+
+    def show_docs(self) -> None:
+        docs = self.study.docs()
+        if not docs:
+            console.print(
+                "[yellow]No documents yet.[/] Add one with /ingest <path-to-pdf>."
+            )
+            return
+        table = Table(title="Study library", border_style="cyan")
+        table.add_column("#")
+        table.add_column("Title")
+        table.add_column("Pages")
+        table.add_column("Chunks")
+        table.add_column("Path")
+        for doc in docs:
+            table.add_row(
+                str(doc["id"]),
+                doc["title"],
+                str(doc["pages"]),
+                str(doc["chunk_count"]),
+                doc["path"],
+            )
+        console.print(table)
+        stats = self.study.stats()
+        model = stats["embedding_model"] or self.config.study_cfg.embedding_model
+        console.print(
+            f"[dim]embedding: {model} ({stats['embedding_dim'] or '?'}-dim) · "
+            f"vectors: {'sqlite-vec' if stats['vec'] else 'brute force'} · "
+            f"lexical: {'FTS5' if stats['fts'] else 'off'} · "
+            f"top-k: {self.config.study_cfg.top_k}[/]"
+        )
+
+    def ingest(self, arg: str) -> None:
+        if not arg:
+            console.print("[yellow]usage: /ingest <path-to-pdf> [--force][/]")
+            return
+        force = "--force" in arg
+        path_text = arg.replace("--force", "").strip().strip('"').strip("'")
+        path = Path(path_text).expanduser()
+        if not path.is_absolute():
+            path = Path.cwd() / path
+        if not path.exists():
+            console.print(f"[red]not found: {path}[/]")
+            return
+        try:
+            with console.status(f"Ingesting {path.name}...") as status:
+
+                def progress(done: int, total: int) -> None:
+                    status.update(f"Embedding {done}/{total} chunks…")
+
+                summary = self.study.ingest(path, force=force, progress=progress)
+        except StudyError as exc:
+            console.print(f"[red]{exc}[/]")
+            return
+        if summary["skipped"]:
+            console.print(
+                f"[yellow]Already ingested:[/] '{summary['title']}' "
+                f"({summary['chunks']} chunks). Use /ingest <path> --force to re-ingest."
+            )
+        else:
+            console.print(
+                f"[green]Added[/] '{summary['title']}': {summary['pages']} pages, "
+                f"{summary['chunks']} chunks."
+            )
+            if self.mode == "general":
+                console.print(
+                    "[dim]Tip: /mode solve or /mode tutor for cited study answers.[/]"
+                )
+
+    def reindex(self) -> None:
+        total = self.study.stats()["chunks"]
+        if total == 0:
+            console.print("[yellow]Nothing to reindex — no documents ingested.[/]")
+            return
+        try:
+            with console.status(f"Re-embedding {total} chunks...") as status:
+
+                def progress(done: int, posted: int) -> None:
+                    status.update(f"Re-embedding {done}/{posted} chunks…")
+
+                count = self.study.reindex(progress=progress)
+        except StudyError as exc:
+            console.print(f"[red]{exc}[/]")
+            return
+        console.print(f"[green]Reindexed {count} chunks.[/]")
 
     def show_keys(self) -> None:
         table = Table(title="Provider keys", border_style="cyan")
@@ -179,7 +303,7 @@ class ChatApp:
 
     def show_status(self) -> None:
         rows = self.scheduler.status_rows()
-        table = Table(title="Quota ledger (M2)", border_style="cyan")
+        table = Table(title="Quota ledger", border_style="cyan")
         table.add_column("Provider")
         table.add_column("Key")
         table.add_column("RPM")
@@ -228,6 +352,12 @@ class ChatApp:
             f"cache: {stats['exact_entries']} exact · {stats['semantic_entries']} semantic "
             f"· this session: {stats['session_hits']} hits / "
             f"{stats['session_hits'] + stats['session_misses']} lookups"
+        )
+        study = self.study.stats()
+        console.print(
+            f"study: mode [bold]{self.mode}[/] · {study['documents']} docs / "
+            f"{study['chunks']} chunks · vectors: {'sqlite-vec' if study['vec'] else 'brute force'}"
+            f" · lexical: {'FTS5' if study['fts'] else 'off'}"
         )
 
     def show_cost(self) -> None:
@@ -301,16 +431,32 @@ class ChatApp:
             return
         active = self.scheduler.pick({"tools"})
         if active:
-            console.print(f"[dim]{active.name} · {self.model_for(active)}[/]")
+            prefix = "" if self.mode == "general" else f"{self.mode} · "
+            console.print(f"[dim]{prefix}{active.name} · {self.model_for(active)}[/]")
+        self.study.reset_retrieval()
+        verifier = None
+        if self.mode in ("solve", "tutor"):
+            verifier = lambda answer: verify_citations(  # noqa: E731
+                answer, self.study.retrieved_pairs()
+            )
         try:
             result = self.agent.run(
-                self.history, text, model_by_provider=self.model_overrides
+                self.history,
+                text,
+                model_by_provider=self.model_overrides,
+                verify=verifier,
+                system_prompt=system_prompt_for(self.mode),
             )
             if result.cached:
                 console.print("[dim](cached — 0 API calls)[/]")
                 console.print(result.text, markup=False, highlight=False)
             elif result.budget_exhausted:
                 console.print("[yellow](step budget exhausted)[/]")
+            if result.verified is False:
+                console.print(
+                    f"[yellow](citation check failed after one escalation: "
+                    f"{result.verify_reason})[/]"
+                )
         except KeyboardInterrupt:
             console.print("\n[yellow]interrupted[/]")
         except ProviderError as exc:
@@ -345,6 +491,14 @@ class ChatApp:
                     self.show_status()
                 elif command == "cost":
                     self.show_cost()
+                elif command == "mode":
+                    self.set_mode(arg or None)
+                elif command == "docs":
+                    self.show_docs()
+                elif command == "ingest":
+                    self.ingest(arg)
+                elif command == "reindex":
+                    self.reindex()
                 elif command == "model":
                     self.show_models(arg or None)
                 elif command == "clear":
@@ -358,6 +512,7 @@ class ChatApp:
         self.memory.close()
         self.ledger.close()
         self.cache.close()
+        self.study.close()
         for p in self.providers.values():
             p.close()
         console.print("[dim]bye[/]")

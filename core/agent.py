@@ -81,6 +81,7 @@ class Agent:
         memory: Memory,
         step_budget: int = 8,
         cache: Cache | None = None,
+        system_prompt: str | None = None,
         on_text: Callable[[str], None] | None = None,
         on_tool: Callable[[str, dict], None] | None = None,
         on_tool_done: Callable[[str, str], None] | None = None,
@@ -91,6 +92,7 @@ class Agent:
         self.memory = memory
         self.step_budget = step_budget
         self.cache = cache
+        self.system_prompt = system_prompt or SYSTEM_PROMPT
         self.on_text = on_text
         self.on_tool = on_tool
         self.on_tool_done = on_tool_done
@@ -102,6 +104,7 @@ class Agent:
         self,
         history: list[Message],
         model_by_provider: dict[str, str],
+        system_prompt: str,
         force: tuple[Provider, str | None] | None = None,
         with_tools: bool = True,
     ) -> tuple[str, list[ToolCall], Provider, str]:
@@ -117,6 +120,7 @@ class Agent:
             )
 
         tools = self.tools.schemas() if with_tools else None
+        wire = [Message("system", system_prompt), *history]
         last_error: Exception | None = None
         for provider in candidates:
             if force is not None and provider is force[0] and force[1]:
@@ -127,7 +131,7 @@ class Agent:
             text_parts: list[str] = []
             calls: list[ToolCall] = []
             try:
-                for event in provider.stream_turn(history, model=model, tools=tools):
+                for event in provider.stream_turn(wire, model=model, tools=tools):
                     if isinstance(event, TextDelta):
                         text_parts.append(event.text)
                         if self.on_text:
@@ -174,12 +178,13 @@ class Agent:
         self,
         history: list[Message],
         model_by_provider: dict[str, str],
+        system_prompt: str,
         force: tuple[Provider, str | None] | None = None,
     ) -> AgentResult:
         tool_names: list[str] = []
         for step in range(1, self.step_budget + 1):
             text, calls, provider, model = self._turn(
-                history, model_by_provider, force=force
+                history, model_by_provider, system_prompt, force=force
             )
 
             if calls:
@@ -212,7 +217,7 @@ class Agent:
         # Budget exhausted: one final turn without tools so we get prose.
         try:
             text, _, provider, model = self._turn(
-                history, model_by_provider, force=force, with_tools=False
+                history, model_by_provider, system_prompt, force=force, with_tools=False
             )
             note = "\n\n[step budget exhausted — answer may be incomplete]"
             final = Message("assistant", (text or "") + note)
@@ -246,14 +251,16 @@ class Agent:
         user_text: str,
         model_by_provider: dict[str, str] | None = None,
         verify: Callable[[str], tuple[bool, str]] | None = None,
+        system_prompt: str | None = None,
     ) -> AgentResult:
         model_by_provider = model_by_provider or {}
+        effective_prompt = system_prompt or self.system_prompt
         user_msg = Message("user", user_text)
         history.append(user_msg)
         self.memory.append(user_msg)
 
         is_fresh = sum(1 for m in history if m.role == "user") == 1
-        cache_key = exact_key(SYSTEM_PROMPT, history) if self.cache else None
+        cache_key = exact_key(effective_prompt, history) if self.cache else None
 
         # 1) cache lookup — a hit costs zero API calls
         if self.cache is not None and cache_key is not None:
@@ -267,7 +274,7 @@ class Agent:
                 return AgentResult(text=hit, steps=0, cached=True)
 
         # 2) the loop
-        result = self._execute_loop(history, model_by_provider)
+        result = self._execute_loop(history, model_by_provider, effective_prompt)
 
         # 3) verification + ONE escalation on failure
         verified: bool | None = None
@@ -292,6 +299,7 @@ class Agent:
                     result = self._execute_loop(
                         history,
                         model_by_provider,
+                        effective_prompt,
                         force=(esc_provider, esc_model),
                     )
                     result.escalated = True

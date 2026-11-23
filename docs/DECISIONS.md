@@ -25,9 +25,10 @@ venvs created from it inherit that trust.
 - Launch via `uv run python -m cli.main` — the generated `agentic.exe` console
   script is SAC-blocked on this machine (entry point kept for normal machines).
 **Consequences:** M0–M2 deps are pure Python (httpx/rich/pyyaml/dotenv/sympy/pint)
-and 3.14-safe. **Revisit at M3**: check torch/sentence-transformers 3.14 wheel
-availability; if absent, install signed Python 3.12 system-wide (installer from
-python.org, not uv-managed) and rebuild the venv.
+and 3.14-safe.
+**Update (M3, 2026-11-23):** torch 2.15.0 ships a **cp314 win_amd64 wheel**
+(127 MB), and sentence-transformers 6.3 / PyMuPDF 2.1 / sqlite-vec 0.1.9 all
+install and run on this interpreter. No downgrade needed. See DECISIONS #009.
 **Status:** accepted (environment-forced).
 
 ## 003 — Thin httpx adapters, not litellm (2026-11-23)
@@ -78,3 +79,37 @@ Keys only via `.env` → environment; never committed, never logged.
 **Decision:** `cli/main.py` reconfigures stdout/stderr to UTF-8 with
 `errors="replace"` at startup; avoid emoji in CLI strings.
 **Status:** accepted.
+
+## 009 — Embeddings: sentence-transformers MiniLM on CPU, hashing fallback (2026-11-23)
+
+**Context:** M3 needs local embeddings for RAG. The M0 plan was uncertain about
+torch on Python 3.14 (DECISIONS #002).
+**Verification:** `torch 2.15.0` cp314 win_amd64 wheel = 127 MB (not multi-GB);
+`sentence-transformers 6.3`, `transformers 5.24`, `pymupdf 2.1`, `sqlite-vec 0.1.9`
+all resolve and run. `all-MiniLM-L6-v2` (384-d) downloads ~90 MB once and embeds
+on CPU; paraphrase similarity 0.868 vs unrelated 0.059 in a smoke check.
+**Decision:** default `study.embedding_model = all-MiniLM-L6-v2` on CPU, lazy-loaded
+on first ingest/search so CLI startup stays fast. If torch/sentence-transformers
+cannot import, fall back to the pure-Python 384-d hashing embedder so ingestion and
+lexical retrieval still work; embeddings are only compared within a matching model
+identity (`study.db` meta), and `/reindex` rebuilds after a model change.
+**Status:** accepted.
+
+## 010 — Study RAG: hybrid retrieval + provenance citation checks (2026-11-23)
+
+**Context:** Textbook questions need precise definitions/formulas, and citations
+must be trustworthy. Dense retrieval alone misses exact technical terms ("KVL",
+part numbers); lexical alone misses paraphrases. Model-generated citations can be
+hallucinated.
+**Decision:**
+- Ingest page-exact chunks (never crossing pages) with section metadata; hybrid
+  search = sqlite-vec cosine KNN + FTS5 BM25 fused by weighted RRF (lexical 1.15,
+  vector 1.0), top-k context injected (default 4 chunks, ~3.2k chars).
+- `rag_search` returns exact `[Book p.N]` labels; the citation verifier accepts
+  only pages/documents that were actually retrieved (fuzzy titles allowed), and
+  fails answers with no citations when retrieval happened.
+- Verification failure triggers the existing ONE escalation; a failed escalated
+  answer is surfaced explicitly, never silently accepted.
+**Consequences:** Provenance is enforced; semantic correctness of the *choice*
+among retrieved pages still depends on the model (and on retrieval quality).
+**Status:** accepted (scope: M3).

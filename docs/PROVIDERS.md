@@ -4,7 +4,7 @@
 without notice; from M2 the scheduler also self-corrects from real 429 responses
 and rate-limit headers.
 
-## Active adapters (M0)
+## Active adapters (M3)
 
 | Provider | Env key | Free signup | Role | Notes |
 |---|---|---|---|---|
@@ -13,6 +13,17 @@ and rate-limit headers.
 | **Google AI Studio** | `GEMINI_API_KEY` | https://aistudio.google.com/apikey | Gemini Flash workhorse, long context | Native REST streaming (`streamGenerateContent`, SSE) |
 
 The system runs with **even one key**. Current setup: OpenRouter only.
+
+## Local embeddings (M3, no key, free forever)
+
+| Backend | Role | Notes |
+|---|---|---|
+| **sentence-transformers MiniLM** ⭐ | Study RAG embeddings (384-d, CPU) | `all-MiniLM-L6-v2`, ~90 MB one-time download, then fully offline; lazy-loaded |
+| Hashing embedder | Automatic fallback | Pure Python, zero downloads; lexical/FTS5 retrieval still fully works |
+
+Embedding vectors and the model identity live in `data/study.db`. Changing models
+requires `/reindex` (or `uv run python -m study.ingest --reindex`), and mixed
+vector spaces are refused rather than silently compared.
 
 ## Planned adapters (post-M0, config blocks already reserved in `.env.example`)
 
@@ -41,11 +52,11 @@ The system runs with **even one key**. Current setup: OpenRouter only.
 ## How the scheduler uses providers
 
 ```
-M0 (now):  first configured provider in config order; one-shot failover on error
-M2 (next): capability match → quota remaining ∧ not cooling down
-           → rank: latency history → quota health → quality tier
-           → 429/5xx: cooldown + instant failover
-           → verification failure: escalate to stronger free model ONCE
+implemented (M2):
+  capability match → quota remaining ∧ not cooling down
+  → rank: latency history → quota health → quality tier
+  → 429/5xx: cooldown + instant failover (retry-after honored)
+  → verification failure: escalate to stronger free model ONCE
 ```
 
 ## Adding a provider

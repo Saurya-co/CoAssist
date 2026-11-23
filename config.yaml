@@ -26,6 +26,18 @@ cache:
   threshold: 0.75           # cosine similarity for semantic hits (hashing embedder)
   max_entries: 2000         # per cache table, oldest pruned
 
+study:
+  db: data/study.db         # ingested PDFs, chunks, embeddings, FTS index
+  embedding_model: sentence-transformers/all-MiniLM-L6-v2   # CPU, 384-dim
+  embedding_fallback: hashing   # if the model can't load, lexical matching still works
+  chunk_size: 900           # characters per chunk (page-boundary respecting)
+  chunk_overlap: 150        # paragraph-aware overlap between chunks
+  top_k: 4                  # chunks injected into context per study answer
+  candidate_k: 12           # per-retriever candidates before fusion
+  batch_size: 64            # embedding batch size (CPU)
+  min_chars_per_page: 40    # below this average the PDF is probably scanned
+  max_chunks_per_doc: 10000
+
 agent:
   workspace: workspace        # sandbox root for python_exec + file_tool
   history_window: 16          # messages loaded into context per session

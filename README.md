@@ -9,9 +9,9 @@ Efficiency is measured in **quota, tokens, and latency** — not dollars.
 
 ## Status
 
-🚧 **M2 complete** — quota-aware scheduler + SQLite quota ledger, instant 429
-failover with header self-correction, exact + semantic cache, `/status` live quota
-view and `/cost` session report. See [docs/ROADMAP.md](docs/ROADMAP.md) for what's next.
+🚧 **M3 complete** — study companion: local PDF ingestion, hybrid RAG with
+mandatory page citations, Socratic `tutor` and worked `solve` modes. See
+[docs/ROADMAP.md](docs/ROADMAP.md) for what's next.
 
 ## Quickstart
 
@@ -29,21 +29,38 @@ Copy-Item .env.example .env
 
 # 3. Chat
 uv run python -m cli.main
+
+# 4. Study companion (optional) — ingest your own PDFs, then /mode solve
+uv run python -m study.ingest "C:\books\circuits.pdf"
 ```
 
 (`uv run agentic` also works on machines without Smart App Control.)
 
-In the CLI: `/cost` (session efficiency: tokens, latency, cache hit rate, $0),
-`/status` (quota ledger: RPM/daily usage, header-reported remaining, health,
-cooldowns), `/keys` (onboarding status), `/model` (list/switch free models),
-`/tools`, `/help`, `/exit`.
+In the CLI: `/ingest <pdf>` (also `/docs`, `/reindex`), `/mode solve|tutor`,
+`/cost` (session efficiency: tokens, latency, cache hit rate, $0),
+`/status` (quota ledger + study state), `/keys`, `/model`, `/tools`, `/help`,
+`/exit`.
+
+## Study companion
+
+- PDFs are parsed locally (PyMuPDF), chunked page-exactly, embedded locally on CPU
+  with `all-MiniLM-L6-v2` (one ~90 MB download, then offline), and indexed in
+  `data/study.db` (sqlite-vec + FTS5).
+- Study answers **must cite** retrieved passages as `[Book p.N]`; the app verifies
+  every citation against what was actually retrieved and escalates once on failure.
+- `/mode solve` gives verified worked solutions; `/mode tutor` is Socratic with
+  escalating hints. `/mode general` returns to normal assistant behavior.
+- Only the top-k (default 4) relevant passages are ever sent to an API. Original
+  PDFs never leave the machine.
 
 ## The $0 guarantee
 
 - `config.yaml → app.allow_paid: false` is a **hard guard**: paid models are rejected
   at the adapter layer, not just discouraged in prompts.
 - OpenRouter requests are restricted to `:free` model variants.
-- All data (memory, quota ledger, cache, embeddings) stays local in SQLite.
+- All data (memory, quota ledger, cache, study index) stays local in SQLite.
+- Embeddings run locally on CPU (sentence-transformers MiniLM or the zero-dependency
+  hashing fallback) — no paid embedding API, no upload of source PDFs.
 
 ## Docs
 
@@ -62,7 +79,7 @@ agentic_ai/
 ├── config.yaml            # providers, models, quotas, budgets, $0 guard
 ├── .env.example           # key names only, never real keys
 ├── core/                  # config, providers/, scheduler, agent loop, tools/, memory
-├── study/                 # ingest, rag, tutor, solve, quiz, planner (M3+)
+├── study/                 # PDF ingestion, hybrid RAG, citations, tutor/solve modes
 ├── ee/                    # circuit solver, phasors, units, plots (M4)
 ├── cli/                   # rich terminal interface
 ├── eval/                  # smoke tests + benchmark suite (M5)

@@ -55,7 +55,27 @@ request → classify (capability needed, difficulty, size)
 - **`/status`**: live view of quota remaining, cooldowns, latency stats.
 - **Hard $0 guard**: paid models config-locked off; cost report always visible.
 
-## What exists today (M2)
+## Study RAG pipeline (implemented in M3)
+
+```
+PDF → PyMuPDF page text → header/footer removal → page-exact chunks
+    → MiniLM CPU embeddings (lazy; hashing fallback) → SQLite
+        embeddings (blobs) + sqlite-vec KNN + FTS5 BM25
+    → hybrid RRF (lexical weight 1.15) → top-k (default 4) passages
+    → rag_search tool returns [Book p.N] citations
+    → answer streamed → citation verifier (provenance) → fail ⇒ escalate ONCE
+```
+
+- **Citations are mandatory** in solve/tutor mode when sources were retrieved:
+  every `[Book p.N]` must match a passage returned by `rag_search`; fabricated
+  pages and unknown documents fail verification.
+- **Top-k only**: the tool result is capped at ~3.2k chars, never whole PDFs.
+- **Embedding identity** is stored in `study.db`; changing models requires
+  `/reindex`, so mixed vector spaces can never be compared silently.
+- **Modes** are system prompts (`study/prompts.py`) and are part of the exact-cache
+  key, so general and study answers never collide.
+
+## What exists today (M3)
 
 | Component | File(s) | State |
 |---|---|---|
@@ -72,10 +92,14 @@ request → classify (capability needed, difficulty, size)
 | Tools | `core/tools/{sympy,unit,exec,files}_tool.py` | ✅ 4 tools, 12 actions — see ROADMAP M1 |
 | Agent loop | `core/agent.py` | ✅ Step budget, parallel tools, failover reporting, cache integration, verify-once escalation |
 | Memory | `core/memory.py` | ✅ SQLite persistence, windowed load, `_sanitize` for API-valid history |
-| CLI | `cli/main.py` | ✅ streaming chat, `/cost` `/tools` `/keys` `/model` `/status` `/clear` `/help` |
-| Study subsystem | `study/` | ⬜ M3–M4 |
+| CLI | `cli/main.py` | ✅ streaming chat, `/ingest` `/docs` `/reindex` `/mode` `/cost` `/tools` `/keys` `/model` `/status` `/clear` `/help` |
+| PDF ingestion | `study/ingest.py`, `study/chunking.py` | ✅ PyMuPDF extraction, scanned-PDF detection, header/footer removal, de-hyphenation, section metadata, sha256 dedup/force |
+| Embeddings | `study/embeddings.py` | ✅ MiniLM CPU (384-d, lazy), pure-Python hashing fallback |
+| Study store | `study/store.py` | ✅ SQLite: documents/chunks, cosine KNN (sqlite-vec or brute force), FTS5 BM25, hybrid RRF, model-change guard + reindex |
+| RAG + citations | `study/rag.py`, `study/citations.py` | ✅ `rag_search` tool with page/section citations; provenance verifier |
+| Study modes | `study/prompts.py`, `study/service.py` | ✅ solve (worked + verified) and tutor (Socratic hints) system prompts; lazy study service |
 | EE tools | `ee/` | ⬜ M4 |
-| Eval suite | `eval/` | ⬜ M5 (smoke tests: `eval/smoke_m0.py`, `eval/smoke_m1.py`, `eval/smoke_m2.py`) |
+| Eval suite | `eval/` | ⬜ M5 (smoke tests: `eval/smoke_m0.py`, `eval/smoke_m1.py`, `eval/smoke_m2.py`, `eval/smoke_m3.py`) |
 
 ## Key interfaces
 
@@ -106,8 +130,10 @@ All adapters raise typed errors (`RateLimitError` with `retry_after`, `AuthError
 1. **Keys** only enter via environment (`.env` → `os.environ`); never logged, never in config.
 2. **Paid models** are rejected in the adapter before any network call when `allow_paid: false`.
 3. **Study material** is chunked and embedded locally; only top-k relevant chunks ever reach
-   an API request (M3+).
+   an API request.
 4. **Every provider response** updates the quota ledger (latency, tokens, rate headers);
    failures persist cooldowns so scheduling self-corrects across sessions.
 5. **Cached answers** are replayed only from verified, non-budget-exhausted turns;
    semantic hits are limited to fresh single-turn answers that used no tools.
+6. **Study answers** must cite retrieved pages when retrieval happened; citations are
+   verified for provenance before an answer is accepted (one escalation maximum).

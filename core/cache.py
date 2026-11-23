@@ -57,7 +57,9 @@ class HashingEmbedder:
     """
 
     name = "hashing-v2"
-    dim = 256
+
+    def __init__(self, dim: int = 256):
+        self.dim = dim
 
     def embed(self, text: str) -> list[float]:
         tokens = [

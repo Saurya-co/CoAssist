@@ -44,14 +44,26 @@ Every milestone ends **runnable**. No milestone depends on paid services.
 - [x] Smoke tests: `uv run python eval/smoke_m2.py` (56 checks, offline) + live verification
       (exact cache hit = 0 API calls; ledger counters; session report)
 
-## M3 — Study subsystem: RAG + pedagogy
+## M3 — Study subsystem: RAG + pedagogy ✅ (2026-11-23)
 
-- [ ] PDF ingestion: `pymupdf` → chunks → `sentence-transformers` (CPU) → `sqlite-vec`
-- [ ] `rag_search` with page/section citations (citations REQUIRED in study mode)
-- [ ] `tutor` mode (Socratic, escalating hints) and `solve` mode (worked solution + verification)
-- [ ] Context pruning: top-k chunks only
-- [ ] Add deps: `pymupdf`, `sentence-transformers`, `sqlite-vec`
-      (first check torch 3.14 wheel availability — DECISIONS #002)
+- [x] PDF ingestion: PyMuPDF 2.1 → page-exact chunks (headers/footers removed,
+      de-hyphenated, section metadata) → MiniLM CPU embeddings (384-d) → SQLite
+      (float32 blobs + `sqlite-vec` KNN) + FTS5 BM25
+- [x] Hybrid retrieval with reciprocal rank fusion (lexical weight 1.15); brute-force
+      cosine fallback when sqlite-vec is unavailable
+- [x] `rag_search` with page/section citations; citation verifier rejects missing,
+      wrong-page and unknown-document citations (fuzzy titles accepted)
+- [x] `tutor` mode (Socratic, escalating hints) and `solve` mode (worked solution,
+      tool verification) as mode-specific system prompts + citation verification
+- [x] Context pruning: top-k (default 4) chunks, ~3.2k chars per tool result
+- [x] Deps verified on Python 3.14: torch 2.15 (127 MB Windows wheel),
+      sentence-transformers 6.3, sqlite-vec 0.1.9, PyMuPDF 2.1 (DECISIONS #009)
+- [x] CLI: `/ingest <pdf>` (+`--force`), `/docs`, `/reindex`, `/mode general|solve|tutor`;
+      `/status` includes study state
+- [x] Smoke tests: `uv run python eval/smoke_m3.py` (60 checks, offline — no model
+      download, no API key)
+- [x] Live: ingested a 7-page PDF; solve answer cited the correct page; tutor gave a
+      level-1 hint ending with a question
 
 ## M4 — EE depth + quiz
 

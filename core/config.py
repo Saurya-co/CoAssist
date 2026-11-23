@@ -55,6 +55,20 @@ class CacheCfg:
 
 
 @dataclass
+class StudyCfg:
+    db_path: Path = PROJECT_ROOT / "data" / "study.db"
+    embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"
+    embedding_fallback: str = "hashing"  # used if the model cannot be loaded
+    chunk_size: int = 900
+    chunk_overlap: int = 150
+    top_k: int = 4
+    candidate_k: int = 12
+    batch_size: int = 64
+    min_chars_per_page: int = 40
+    max_chunks_per_doc: int = 10000
+
+
+@dataclass
 class AppConfig:
     allow_paid: bool
     step_budget: int
@@ -65,6 +79,7 @@ class AppConfig:
     history_window: int
     scheduler_cfg: SchedulerCfg
     cache_cfg: CacheCfg
+    study_cfg: StudyCfg
 
 
 def load_config(path: Path | None = None) -> AppConfig:
@@ -94,6 +109,10 @@ def load_config(path: Path | None = None) -> AppConfig:
     agent = raw.get("agent", {})
     sched_raw = raw.get("scheduler", {})
     cache_raw = raw.get("cache", {})
+    study_raw = raw.get("study", {})
+    study_db = Path(str(study_raw.get("db", "data/study.db")))
+    if not study_db.is_absolute():
+        study_db = PROJECT_ROOT / study_db
     return AppConfig(
         allow_paid=bool(app.get("allow_paid", False)),
         step_budget=int(app.get("step_budget", 8)),
@@ -115,5 +134,21 @@ def load_config(path: Path | None = None) -> AppConfig:
             semantic=bool(cache_raw.get("semantic", True)),
             threshold=float(cache_raw.get("threshold", 0.75)),
             max_entries=int(cache_raw.get("max_entries", 2000)),
+        ),
+        study_cfg=StudyCfg(
+            db_path=study_db,
+            embedding_model=str(
+                study_raw.get(
+                    "embedding_model", "sentence-transformers/all-MiniLM-L6-v2"
+                )
+            ),
+            embedding_fallback=str(study_raw.get("embedding_fallback", "hashing")),
+            chunk_size=int(study_raw.get("chunk_size", 900)),
+            chunk_overlap=int(study_raw.get("chunk_overlap", 150)),
+            top_k=int(study_raw.get("top_k", 4)),
+            candidate_k=int(study_raw.get("candidate_k", 12)),
+            batch_size=int(study_raw.get("batch_size", 64)),
+            min_chars_per_page=int(study_raw.get("min_chars_per_page", 40)),
+            max_chunks_per_doc=int(study_raw.get("max_chunks_per_doc", 10000)),
         ),
     )
