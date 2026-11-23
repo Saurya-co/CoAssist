@@ -33,3 +33,4 @@ Thumbs.db
 
 # Eval artifacts (results are committed selectively)
 eval/runs/
+eval/results/
