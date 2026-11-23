@@ -1,12 +1,14 @@
-"""Agentic AI CLI — M0: streaming chat over the free provider pool.
+"""Agentic AI CLI — M1: streaming agent chat with tools.
 
-Commands: /keys /model /status /clear /help /exit
+Commands: /tools /keys /model /status /clear /help /exit
 Study modes (tutor/solve/quiz/plan) arrive in M3–M4.
 """
 
 from __future__ import annotations
 
+import json
 import sys
+from pathlib import Path
 
 from rich.console import Console
 from rich.panel import Panel
@@ -19,25 +21,28 @@ for _stream in (sys.stdout, sys.stderr):
     except (AttributeError, ValueError):
         pass
 
+from core.agent import Agent
 from core.config import load_config
+from core.memory import Memory
 from core.providers import (
     AuthError,
-    Message,
     Provider,
     ProviderError,
     RateLimitError,
     build_providers,
 )
 from core.scheduler import Scheduler
+from core.tools import build_default_registry
 
 console = Console()
 
 HELP = """\
+[bold]/tools[/]           list registered tools
 [bold]/keys[/]            show provider key status + signup links
 [bold]/model[/]           list free models for the active provider
 [bold]/model <id>[/]      switch model (free models only)
 [bold]/status[/]          provider health + $0 guard state
-[bold]/clear[/]           reset conversation history
+[bold]/clear[/]           reset conversation history (persisted)
 [bold]/help[/]            this help
 [bold]/exit[/]            quit (Ctrl+C also works)"""
 
@@ -47,8 +52,52 @@ class ChatApp:
         self.config = load_config()
         self.providers = build_providers(self.config)
         self.scheduler = Scheduler(self.providers, self.config.scheduler_order)
-        self.history: list[Message] = []
         self.model_overrides: dict[str, str] = {}
+        self.config.workspace.mkdir(parents=True, exist_ok=True)
+
+        self.registry = build_default_registry(self.config.workspace)
+        self.memory = Memory(Path("data") / "memory.db")
+        self.history = self.memory.recent(self.config.history_window)
+
+        self._stream_open = False
+        self.agent = Agent(
+            scheduler=self.scheduler,
+            tools=self.registry,
+            memory=self.memory,
+            step_budget=self.config.step_budget,
+            on_text=self._on_text,
+            on_tool=self._on_tool,
+            on_tool_done=self._on_tool_done,
+            on_error=self._on_error,
+        )
+
+    # ------------------------------------------------------------------ callbacks
+
+    def _on_text(self, delta: str) -> None:
+        self._stream_open = True
+        console.print(delta, end="", markup=False, highlight=False, soft_wrap=True)
+
+    def _close_stream(self) -> None:
+        if self._stream_open:
+            console.print()
+            self._stream_open = False
+
+    def _on_tool(self, name: str, args: dict) -> None:
+        self._close_stream()
+        shown = json.dumps(args, ensure_ascii=False)
+        if len(shown) > 70:
+            shown = shown[:70] + "…"
+        console.print(f"[dim]⚙ {name} {shown}[/]")
+
+    def _on_tool_done(self, name: str, result: str) -> None:
+        first = result.strip().splitlines()[0] if result.strip() else ""
+        if len(first) > 100:
+            first = first[:100] + "…"
+        console.print(f"[dim]   ↳ {first}[/]")
+
+    def _on_error(self, message: str) -> None:
+        self._close_stream()
+        console.print(f"[yellow]{message}[/]")
 
     # ------------------------------------------------------------------ helpers
 
@@ -71,7 +120,7 @@ class ChatApp:
             subtitle = "[yellow]no API keys configured — run /keys for onboarding[/]"
         console.print(
             Panel(
-                "[bold]Agentic AI[/] [dim]M0 — free-first general assistant[/]\n" + subtitle,
+                "[bold]Agentic AI[/] [dim]M1 — agent + tools[/]\n" + subtitle,
                 border_style="cyan",
             )
         )
@@ -79,6 +128,17 @@ class ChatApp:
             self.show_keys()
 
     # ----------------------------------------------------------------- commands
+
+    def show_tools(self) -> None:
+        table = Table(title="Registered tools", border_style="cyan")
+        table.add_column("Tool")
+        table.add_column("Description")
+        for spec in [
+            self.registry._tools[n] for n in self.registry.names()  # noqa: SLF001
+        ]:
+            table.add_row(spec.name, spec.description.split(".")[0] + ".")
+        console.print(table)
+        console.print(f"[dim]workspace: {self.config.workspace}[/]")
 
     def show_keys(self) -> None:
         table = Table(title="Provider keys", border_style="cyan")
@@ -103,7 +163,9 @@ class ChatApp:
         )
 
     def show_status(self) -> None:
-        table = Table(title="Status (M0 — full quota ledger arrives in M2)", border_style="cyan")
+        table = Table(
+            title="Status (quota ledger arrives in M2)", border_style="cyan"
+        )
         table.add_column("Provider")
         table.add_column("Key")
         table.add_column("Model")
@@ -126,7 +188,11 @@ class ChatApp:
             if self.config.allow_paid
             else "[green]ON — paid models blocked[/]"
         )
-        console.print(f"$0 guard: {guard}   step budget: {self.config.step_budget}")
+        console.print(
+            f"$0 guard: {guard}   step budget: {self.config.step_budget}   "
+            f"history: {len(self.history)} msgs (window {self.config.history_window})   "
+            f"tools: {len(self.registry.names())}"
+        )
 
     def show_models(self, arg: str | None) -> None:
         active = self.active()
@@ -160,38 +226,22 @@ class ChatApp:
     # --------------------------------------------------------------------- chat
 
     def chat(self, text: str) -> None:
-        candidates = self.scheduler.candidates()
-        if not candidates:
+        if not self.scheduler.candidates():
             console.print("[yellow]No API keys configured — run /keys.[/]")
             return
-        self.history.append(Message("user", text))
-        reply_parts: list[str] = []
-        last_error: Exception | None = None
-        for provider in candidates:
-            reply_parts = []
-            console.print(f"[dim]{provider.name} · {self.model_for(provider)}[/]")
-            try:
-                for delta in provider.stream_chat(
-                    self.history, self.model_overrides.get(provider.name)
-                ):
-                    reply_parts.append(delta)
-                    console.print(delta, end="", markup=False, highlight=False, soft_wrap=True)
-                console.print()
-                self.history.append(Message("assistant", "".join(reply_parts)))
-                return
-            except KeyboardInterrupt:
-                console.print("\n[yellow]interrupted[/]")
-                if reply_parts:
-                    self.history.append(Message("assistant", "".join(reply_parts)))
-                return
-            except (RateLimitError, AuthError, ProviderError) as exc:
-                console.print()
-                last_error = exc
-                console.print(f"[yellow]{exc}[/]")
-                if len(candidates) > 1:
-                    console.print("[dim]failing over to next provider...[/]")
-        self.history.pop()  # drop the unanswered user turn
-        console.print(f"[red]All providers failed. Last error: {last_error}[/]")
+        active = self.active()
+        if active:
+            console.print(f"[dim]{active.name} · {self.model_for(active)}[/]")
+        try:
+            self.agent.run(
+                self.history, text, model_by_provider=self.model_overrides
+            )
+        except KeyboardInterrupt:
+            console.print("\n[yellow]interrupted[/]")
+        except ProviderError as exc:
+            console.print(f"\n[red]{exc}[/]")
+        finally:
+            self._close_stream()
 
     # --------------------------------------------------------------------- loop
 
@@ -212,6 +262,8 @@ class ChatApp:
                     break
                 elif command == "help":
                     console.print(HELP)
+                elif command == "tools":
+                    self.show_tools()
                 elif command == "keys":
                     self.show_keys()
                 elif command == "status":
@@ -219,12 +271,14 @@ class ChatApp:
                 elif command == "model":
                     self.show_models(arg or None)
                 elif command == "clear":
+                    self.memory.clear()
                     self.history.clear()
                     console.print("[green]History cleared.[/]")
                 else:
                     console.print(f"[yellow]Unknown command /{command} — try /help[/]")
                 continue
             self.chat(text)
+        self.memory.close()
         for p in self.providers.values():
             p.close()
         console.print("[dim]bye[/]")

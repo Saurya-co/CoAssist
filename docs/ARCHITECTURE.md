@@ -60,18 +60,21 @@ request → classify (capability needed, difficulty, size)
 | Component | File(s) | State |
 |---|---|---|
 | Config loader | `core/config.py` | ✅ Loads `config.yaml` + `.env`, typed dataclasses |
-| Provider base | `core/providers/base.py` | ✅ `Message`, streaming interface, `RateLimitError`/`AuthError`, rate-header capture |
-| OpenAI-compatible layer | `core/providers/openai_compat.py` | ✅ Shared SSE streaming for OpenRouter + Groq |
+| Provider base | `core/providers/base.py` | ✅ `Message`/`ToolCall`/`Event`, streaming + tool-call interface, typed errors, rate-header capture |
+| OpenAI-compatible layer | `core/providers/openai_compat.py` | ✅ Shared SSE streaming + `delta.tool_calls` accumulation (OpenRouter, Groq) |
 | OpenRouter adapter | `core/providers/openrouter.py` | ✅ `:free`-only guard, live free-model listing |
 | Groq adapter | `core/providers/groq.py` | ✅ via shared layer |
-| Gemini adapter | `core/providers/gemini.py` | ✅ native REST `streamGenerateContent` (SSE) |
+| Gemini adapter | `core/providers/gemini.py` | ✅ native REST SSE, `functionDeclarations`/`functionCall`/`functionResponse` mapping |
 | Scheduler | `core/scheduler.py` | 🚧 M0 stub: first configured provider in config order; one-shot failover on error. Full quota scheduler in M2. |
-| CLI | `cli/main.py` | ✅ streaming chat, `/keys` `/model` `/status` `/clear` `/help` `/exit`; in-memory session history |
-| Agent loop + tools | `core/agent.py`, `core/tools/` | ⬜ M1 |
+| Tool registry | `core/tools/registry.py` | ✅ Typed `ToolSpec`, JSON schemas, error-normalizing `execute()`, shared context injection |
+| Tools | `core/tools/{sympy,unit,exec,files}_tool.py` | ✅ 4 tools, 12 actions — see ROADMAP M1 |
+| Agent loop | `core/agent.py` | ✅ Step budget, parallel tool execution, provider failover, budget-exhaustion fallback |
+| Memory | `core/memory.py` | ✅ SQLite persistence, windowed load, `_sanitize` for API-valid history |
+| CLI | `cli/main.py` | ✅ streaming agent chat, `/tools` `/keys` `/model` `/status` `/clear` `/help` |
 | Quota ledger + cache | `core/quota.py`, `core/cache.py` | ⬜ M2 |
 | Study subsystem | `study/` | ⬜ M3–M4 |
 | EE tools | `ee/` | ⬜ M4 |
-| Eval suite | `eval/` | ⬜ M5 |
+| Eval suite | `eval/` | ⬜ M5 (smoke tests exist: `eval/smoke_m0.py`, `eval/smoke_m1.py`) |
 
 ## Key interfaces
 

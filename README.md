@@ -9,8 +9,8 @@ Efficiency is measured in **quota, tokens, and latency** — not dollars.
 
 ## Status
 
-🚧 **M0 complete** — provider adapters (OpenRouter, Groq, Gemini), streaming CLI chat,
-`/keys` onboarding. See [docs/ROADMAP.md](docs/ROADMAP.md) for what's next.
+🚧 **M1 complete** — agent loop + tools (SymPy, pint, sandboxed Python, files)
++ SQLite memory. See [docs/ROADMAP.md](docs/ROADMAP.md) for what's next.
 
 ## Quickstart
 
@@ -58,11 +58,13 @@ In the CLI: `/keys` (onboarding status), `/model` (list/switch free models),
 agentic_ai/
 ├── config.yaml            # providers, models, quotas, budgets, $0 guard
 ├── .env.example           # key names only, never real keys
-├── core/                  # config, providers/, scheduler (agent loop, tools: M1+)
+├── core/                  # config, providers/, scheduler, agent loop, tools/, memory
 ├── study/                 # ingest, rag, tutor, solve, quiz, planner (M3+)
 ├── ee/                    # circuit solver, phasors, units, plots (M4)
 ├── cli/                   # rich terminal interface
-└── eval/                  # benchmark suite + results (M5)
+├── eval/                  # smoke tests + benchmark suite (M5)
+├── data/                  # local SQLite (memory, quotas, cache) — gitignored
+└── workspace/             # agent sandbox for files + code exec — gitignored
 ```
 
 ## License

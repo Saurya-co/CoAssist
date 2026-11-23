@@ -3,19 +3,55 @@
 Typed errors let the scheduler react (cooldown, failover, re-auth) without
 parsing error strings. Rate-limit headers are captured on every response so
 the M2 quota ledger can learn real limits.
+
+Tool-calling contract (M1):
+- `Message` carries optional `tool_calls` (assistant turn) and
+  `tool_call_id`/`name` (tool-result turn).
+- `stream_turn()` yields a sequence of events: `TextDelta` while the model
+  writes, then at most one `ToolCallsDone` if the model invoked tools.
 """
 
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+
+
+@dataclass
+class ToolCall:
+    id: str
+    name: str
+    arguments: dict
+
+
+@dataclass
+class ToolResult:
+    id: str  # tool_call_id, echoes the request
+    name: str
+    content: str
 
 
 @dataclass
 class Message:
-    role: str  # "system" | "user" | "assistant"
-    content: str
+    role: str  # "system" | "user" | "assistant" | "tool"
+    content: str = ""
+    tool_calls: list[ToolCall] | None = None
+    tool_call_id: str | None = None
+    name: str | None = None  # tool name, for tool-role messages
+
+
+@dataclass
+class TextDelta:
+    text: str
+
+
+@dataclass
+class ToolCallsDone:
+    calls: list[ToolCall]
+
+
+Event = TextDelta | ToolCallsDone
 
 
 class ProviderError(Exception):
@@ -72,7 +108,7 @@ def parse_rate_headers(headers) -> RateInfo:
 
 
 class Provider(ABC):
-    """A free-tier LLM provider with streaming chat."""
+    """A free-tier LLM provider with streaming chat + tool calls."""
 
     name: str = "base"
 
@@ -85,10 +121,16 @@ class Provider(ABC):
         """Free models available through this provider."""
 
     @abstractmethod
-    def stream_chat(
-        self, messages: list[Message], model: str | None = None
-    ) -> Iterator[str]:
-        """Yield assistant text deltas. Raises typed ProviderError subclasses."""
+    def stream_turn(
+        self,
+        messages: list[Message],
+        model: str | None = None,
+        tools: list[dict] | None = None,
+    ) -> Iterator[Event]:
+        """Yield TextDelta events, optionally ending with ToolCallsDone.
+
+        Raises typed ProviderError subclasses.
+        """
 
     def close(self) -> None:  # pragma: no cover - optional override
         pass

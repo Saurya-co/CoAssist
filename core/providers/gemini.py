@@ -1,7 +1,11 @@
 """Google AI Studio (Gemini) adapter — native REST streaming.
 
-Gemini is not OpenAI-compatible: it uses `contents` with role `model` for the
-assistant, a separate `systemInstruction`, and SSE via `?alt=sse`.
+Gemini is not OpenAI-compatible:
+- `contents` with role `model` for the assistant, `systemInstruction` separate
+- tool declarations go in `tools[].functionDeclarations`
+- tool results come back as `parts[].functionCall` (parsed dict, not a string)
+- tool results are sent as role `user` with `parts[].functionResponse`
+- SSE via `?alt=sse`
 """
 
 from __future__ import annotations
@@ -14,13 +18,65 @@ import httpx
 from ..config import ProviderConfig
 from .base import (
     AuthError,
+    Event,
     Message,
     Provider,
     ProviderError,
     RateInfo,
     RateLimitError,
+    TextDelta,
+    ToolCall,
+    ToolCallsDone,
     parse_rate_headers,
 )
+
+
+def to_gemini_payload(messages: list[Message], tools: list[dict] | None) -> dict:
+    system_texts = [m.content for m in messages if m.role == "system"]
+    contents: list[dict] = []
+    for m in messages:
+        if m.role == "system":
+            continue
+        if m.role == "tool":
+            contents.append(
+                {
+                    "role": "user",
+                    "parts": [
+                        {
+                            "functionResponse": {
+                                "name": m.name or "tool",
+                                "response": {"result": m.content},
+                            }
+                        }
+                    ],
+                }
+            )
+            continue
+        parts: list[dict] = []
+        if m.content:
+            parts.append({"text": m.content})
+        if m.role == "assistant" and m.tool_calls:
+            for tc in m.tool_calls:
+                parts.append(
+                    {"functionCall": {"name": tc.name, "arguments": tc.arguments}}
+                )
+        if parts:
+            contents.append(
+                {"role": "model" if m.role == "assistant" else "user", "parts": parts}
+            )
+
+    payload: dict = {"contents": contents}
+    if system_texts:
+        payload["systemInstruction"] = {
+            "parts": [{"text": "\n\n".join(system_texts)}]
+        }
+    if tools:
+        # Our schemas are OpenAI-shaped: {type:"function", function:{...}}
+        decls = [
+            t["function"] if t.get("type") == "function" else t for t in tools
+        ]
+        payload["tools"] = [{"functionDeclarations": decls}]
+    return payload
 
 
 class GeminiProvider(Provider):
@@ -37,9 +93,12 @@ class GeminiProvider(Provider):
     def list_models(self) -> list[str]:
         return list(self.cfg.models)
 
-    def stream_chat(
-        self, messages: list[Message], model: str | None = None
-    ) -> Iterator[str]:
+    def stream_turn(
+        self,
+        messages: list[Message],
+        model: str | None = None,
+        tools: list[dict] | None = None,
+    ) -> Iterator[Event]:
         model = model or self.cfg.default_model
         key = self.cfg.api_key
         if not key:
@@ -48,19 +107,8 @@ class GeminiProvider(Provider):
                 f"(signup: {self.cfg.signup_url})."
             )
 
-        system_texts = [m.content for m in messages if m.role == "system"]
-        contents = [
-            {
-                "role": "model" if m.role == "assistant" else "user",
-                "parts": [{"text": m.content}],
-            }
-            for m in messages
-            if m.role != "system"
-        ]
-        payload: dict = {"contents": contents}
-        if system_texts:
-            payload["systemInstruction"] = {"parts": [{"text": "\n\n".join(system_texts)}]}
-
+        payload = to_gemini_payload(messages, tools)
+        calls: list[ToolCall] = []
         try:
             with self._client.stream(
                 "POST",
@@ -77,8 +125,12 @@ class GeminiProvider(Provider):
                             retry_after=self.last_rate_info.retry_after,
                         )
                     if resp.status_code in (401, 403):
-                        raise AuthError(f"{self.name}: auth failed ({resp.status_code}). {body[:200]}")
-                    raise ProviderError(f"{self.name}: HTTP {resp.status_code}. {body[:300]}")
+                        raise AuthError(
+                            f"{self.name}: auth failed ({resp.status_code}). {body[:200]}"
+                        )
+                    raise ProviderError(
+                        f"{self.name}: HTTP {resp.status_code}. {body[:300]}"
+                    )
                 for line in resp.iter_lines():
                     if not line.startswith("data:"):
                         continue
@@ -87,14 +139,34 @@ class GeminiProvider(Provider):
                     except json.JSONDecodeError:
                         continue
                     if "error" in obj:
-                        raise ProviderError(f"{self.name}: stream error: {obj['error']}")
+                        raise ProviderError(
+                            f"{self.name}: stream error: {obj['error']}"
+                        )
                     for cand in obj.get("candidates", []):
                         for part in (cand.get("content") or {}).get("parts", []):
                             text = part.get("text")
                             if text:
-                                yield text
+                                yield TextDelta(text)
+                            fc = part.get("functionCall")
+                            if fc:
+                                args = fc.get("arguments") or {}
+                                if not isinstance(args, dict):
+                                    try:
+                                        args = json.loads(args)
+                                    except (json.JSONDecodeError, TypeError):
+                                        args = {"_raw": str(args)}
+                                calls.append(
+                                    ToolCall(
+                                        id=f"call_{len(calls)}_{fc.get('name', 'tool')}",
+                                        name=fc.get("name", "tool"),
+                                        arguments=args,
+                                    )
+                                )
         except httpx.HTTPError as exc:
             raise ProviderError(f"{self.name}: network error: {exc}") from exc
+
+        if calls:
+            yield ToolCallsDone(calls)
 
     def close(self) -> None:
         self._client.close()

@@ -2,6 +2,9 @@
 
 Both providers speak the same wire protocol, so the streaming/error logic lives
 here once. Subclasses customize model guards and headers.
+
+Tool calls arrive as incremental `delta.tool_calls[]` fragments keyed by index;
+they are accumulated and yielded as one `ToolCallsDone` event at stream end.
 """
 
 from __future__ import annotations
@@ -14,13 +17,49 @@ import httpx
 from ..config import ProviderConfig
 from .base import (
     AuthError,
+    Event,
     Message,
     Provider,
     ProviderError,
     RateInfo,
     RateLimitError,
+    TextDelta,
+    ToolCall,
+    ToolCallsDone,
     parse_rate_headers,
 )
+
+
+def to_openai_messages(messages: list[Message]) -> list[dict]:
+    """Map our Message objects to OpenAI chat-completions wire format."""
+    out: list[dict] = []
+    for m in messages:
+        if m.role == "assistant":
+            d: dict = {"role": "assistant", "content": m.content or None}
+            if m.tool_calls:
+                d["tool_calls"] = [
+                    {
+                        "id": tc.id,
+                        "type": "function",
+                        "function": {
+                            "name": tc.name,
+                            "arguments": json.dumps(tc.arguments),
+                        },
+                    }
+                    for tc in m.tool_calls
+                ]
+            out.append(d)
+        elif m.role == "tool":
+            out.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": m.tool_call_id,
+                    "content": m.content,
+                }
+            )
+        else:
+            out.append({"role": m.role, "content": m.content})
+    return out
 
 
 class OpenAICompatProvider(Provider):
@@ -53,9 +92,12 @@ class OpenAICompatProvider(Provider):
             raise AuthError(f"{self.name}: auth failed ({status}). {body[:200]}")
         raise ProviderError(f"{self.name}: HTTP {status}. {body[:300]}")
 
-    def stream_chat(
-        self, messages: list[Message], model: str | None = None
-    ) -> Iterator[str]:
+    def stream_turn(
+        self,
+        messages: list[Message],
+        model: str | None = None,
+        tools: list[dict] | None = None,
+    ) -> Iterator[Event]:
         model = model or self.cfg.default_model
         self._check_model(model)
         key = self.cfg.api_key
@@ -65,13 +107,17 @@ class OpenAICompatProvider(Provider):
                 f"(signup: {self.cfg.signup_url})."
             )
 
-        payload = {
+        payload: dict = {
             "model": model,
-            "messages": [{"role": m.role, "content": m.content} for m in messages],
+            "messages": to_openai_messages(messages),
             "stream": True,
         }
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
         headers = {"Authorization": f"Bearer {key}", **self._extra_headers()}
 
+        tool_acc: dict[int, dict] = {}
         try:
             with self._client.stream(
                 "POST", "/chat/completions", json=payload, headers=headers
@@ -92,15 +138,55 @@ class OpenAICompatProvider(Provider):
                         continue
                     if "error" in obj:  # some providers error mid-stream
                         err = obj["error"]
-                        msg = err.get("message", str(err)) if isinstance(err, dict) else str(err)
+                        msg = (
+                            err.get("message", str(err))
+                            if isinstance(err, dict)
+                            else str(err)
+                        )
                         raise ProviderError(f"{self.name}: stream error: {msg}")
                     choices = obj.get("choices") or []
-                    if choices:
-                        text = (choices[0].get("delta") or {}).get("content")
-                        if text:
-                            yield text
+                    if not choices:
+                        continue
+                    delta = choices[0].get("delta") or {}
+                    text = delta.get("content")
+                    if text:
+                        yield TextDelta(text)
+                    for frag in delta.get("tool_calls") or []:
+                        idx = frag.get("index", 0)
+                        acc = tool_acc.setdefault(
+                            idx, {"id": None, "name": None, "arguments": ""}
+                        )
+                        if frag.get("id"):
+                            acc["id"] = frag["id"]
+                        fn = frag.get("function") or {}
+                        if fn.get("name"):
+                            acc["name"] = fn["name"] or acc["name"]
+                        if fn.get("arguments"):
+                            acc["arguments"] += fn["arguments"]
         except httpx.HTTPError as exc:
             raise ProviderError(f"{self.name}: network error: {exc}") from exc
+
+        calls: list[ToolCall] = []
+        for idx in sorted(tool_acc):
+            acc = tool_acc[idx]
+            if not acc["name"]:
+                continue
+            raw = acc["arguments"] or "{}"
+            try:
+                args = json.loads(raw)
+            except json.JSONDecodeError:
+                args = {}
+            if not isinstance(args, dict):
+                args = {"_raw": raw}
+            calls.append(
+                ToolCall(
+                    id=acc["id"] or f"call_{idx}_{acc['name']}",
+                    name=acc["name"],
+                    arguments=args,
+                )
+            )
+        if calls:
+            yield ToolCallsDone(calls)
 
     def close(self) -> None:
         self._client.close()

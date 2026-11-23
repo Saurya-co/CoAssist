@@ -14,6 +14,10 @@ scheduler:
   # M2: replaced by quota-aware ranking (latency history -> quota health -> quality).
   order: [openrouter, groq, gemini]
 
+agent:
+  workspace: workspace        # sandbox root for python_exec + file_tool
+  history_window: 16          # messages loaded into context per session
+
 providers:
   openrouter:
     enabled: true

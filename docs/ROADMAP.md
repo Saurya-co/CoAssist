@@ -15,14 +15,20 @@ Every milestone ends **runnable**. No milestone depends on paid services.
 - [x] Smoke tests pass: `uv run python eval/smoke_m0.py` (7 checks)
 - [x] Live chat verified with OpenRouter key (streaming round-trip OK)
 
-## M1 — Agent loop + tools
+## M1 — Agent loop + tools ✅ (2026-11-23)
 
-- [ ] `plan → act → observe → verify → answer` loop, hard step budget (default 8)
-- [ ] Typed tool registry, parallel tool calls
-- [ ] Tools: `sympy_solver`, `python_exec` (sandboxed subprocess, timeout, no network),
-      file read/write (workspace-scoped), `unit_check` (pint)
-- [ ] SQLite session memory (conversation history persisted)
-- [ ] Add deps: `sympy`, `pint`
+- [x] `plan → act → observe → verify → answer` loop, hard step budget (default 8)
+- [x] Typed tool registry with JSON schemas; tool calls run in parallel (ThreadPoolExecutor)
+- [x] Tools: `sympy_solver` (solve/diff/integrate/series/limit/ode/evaluate/simplify/expand/factor),
+      `python_exec` (sandboxed subprocess: no network, whitelist env → no secrets, timeout+tree-kill),
+      `file_tool` (read/write/list, workspace-scoped, traversal guard), `unit_check` (pint:
+      convert/check/verify with friendly dimension names)
+- [x] SQLite session memory (`data/memory.db`), windowed load, wire-valid sanitize of partial tool turns
+- [x] Provider tool-calling: OpenAI-compat `delta.tool_calls` accumulation, Gemini `functionCall`
+      / `functionResponse` mapping; `stream_turn()` event stream (`TextDelta` → `ToolCallsDone`)
+- [x] CLI: `/tools`, streaming with tool activity lines (`⚙ tool …` / `↳ result`), `/clear` clears DB
+- [x] Smoke tests: `uv run python eval/smoke_m1.py` (34 checks, offline) + live OpenRouter run
+      (5 tool calls, self-corrected tool errors, multi-step)
 
 ## M2 — Quota scheduler + efficiency
 

@@ -40,6 +40,8 @@ class AppConfig:
     request_timeout: float
     scheduler_order: list[str]
     providers: dict[str, ProviderConfig]
+    workspace: Path
+    history_window: int
 
 
 def load_config(path: Path | None = None) -> AppConfig:
@@ -63,10 +65,13 @@ def load_config(path: Path | None = None) -> AppConfig:
         )
 
     order = raw.get("scheduler", {}).get("order", list(providers))
+    agent = raw.get("agent", {})
     return AppConfig(
         allow_paid=bool(app.get("allow_paid", False)),
         step_budget=int(app.get("step_budget", 8)),
         request_timeout=float(app.get("request_timeout", 120)),
         scheduler_order=[n for n in order if n in providers],
         providers=providers,
+        workspace=PROJECT_ROOT / str(agent.get("workspace", "workspace")),
+        history_window=int(agent.get("history_window", 16)),
     )

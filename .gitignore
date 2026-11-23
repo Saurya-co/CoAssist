@@ -9,6 +9,9 @@
 data/
 cache/
 
+# Agent workspace (student notes, generated solutions — local by design)
+workspace/
+
 # Python
 __pycache__/
 *.py[cod]
