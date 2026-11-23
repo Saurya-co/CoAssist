@@ -12,8 +12,8 @@ Every milestone ends **runnable**. No milestone depends on paid services.
 - [x] Typed errors (`RateLimitError`, `AuthError`) + rate-limit header capture
 - [x] Scheduler stub: first configured provider, one-shot failover
 - [x] Rich streaming CLI: chat, `/keys` onboarding, `/model`, `/status`, `/clear`, `/help`
-- [x] Smoke tests pass: `uv run python eval/smoke_m0.py` (9 checks, no key needed)
-- [ ] Live chat verified with user's OpenRouter key (pending `.env`)
+- [x] Smoke tests pass: `uv run python eval/smoke_m0.py` (7 checks)
+- [x] Live chat verified with OpenRouter key (streaming round-trip OK)
 
 ## M1 — Agent loop + tools
 
