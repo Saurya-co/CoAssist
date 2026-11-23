@@ -10,6 +10,7 @@ they are accumulated and yielded as one `ToolCallsDone` event at stream end.
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import Iterator
 
 import httpx
@@ -111,6 +112,7 @@ class OpenAICompatProvider(Provider):
             "model": model,
             "messages": to_openai_messages(messages),
             "stream": True,
+            "stream_options": {"include_usage": True},
         }
         if tools:
             payload["tools"] = tools
@@ -118,6 +120,10 @@ class OpenAICompatProvider(Provider):
         headers = {"Authorization": f"Bearer {key}", **self._extra_headers()}
 
         tool_acc: dict[int, dict] = {}
+        self.last_latency_ms = None
+        self.last_ttft_ms = None
+        self.last_usage = None
+        t0 = time.monotonic()
         try:
             with self._client.stream(
                 "POST", "/chat/completions", json=payload, headers=headers
@@ -144,14 +150,24 @@ class OpenAICompatProvider(Provider):
                             else str(err)
                         )
                         raise ProviderError(f"{self.name}: stream error: {msg}")
+                    usage = obj.get("usage")
+                    if usage:
+                        self.last_usage = {
+                            "prompt_tokens": usage.get("prompt_tokens"),
+                            "completion_tokens": usage.get("completion_tokens"),
+                        }
                     choices = obj.get("choices") or []
                     if not choices:
                         continue
                     delta = choices[0].get("delta") or {}
                     text = delta.get("content")
                     if text:
+                        if self.last_ttft_ms is None:
+                            self.last_ttft_ms = (time.monotonic() - t0) * 1000
                         yield TextDelta(text)
                     for frag in delta.get("tool_calls") or []:
+                        if self.last_ttft_ms is None:
+                            self.last_ttft_ms = (time.monotonic() - t0) * 1000
                         idx = frag.get("index", 0)
                         acc = tool_acc.setdefault(
                             idx, {"id": None, "name": None, "arguments": ""}
@@ -165,6 +181,16 @@ class OpenAICompatProvider(Provider):
                             acc["arguments"] += fn["arguments"]
         except httpx.HTTPError as exc:
             raise ProviderError(f"{self.name}: network error: {exc}") from exc
+        finally:
+            self.last_latency_ms = (time.monotonic() - t0) * 1000
+            if self.last_ttft_ms is None:
+                self.last_ttft_ms = self.last_latency_ms
+            if self.last_usage is None:  # estimate when provider sends no usage
+                est_prompt = sum(len(m.content) for m in messages) // 4
+                self.last_usage = {
+                    "prompt_tokens": est_prompt,
+                    "completion_tokens": None,
+                }
 
         calls: list[ToolCall] = []
         for idx in sorted(tool_acc):

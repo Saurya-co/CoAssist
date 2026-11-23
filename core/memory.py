@@ -90,6 +90,15 @@ class Memory:
         self._conn.execute("DELETE FROM messages WHERE session=?", (self.session,))
         self._conn.commit()
 
+    def pop_last(self) -> None:
+        """Remove the most recent message (used to replace an unverified answer)."""
+        self._conn.execute(
+            "DELETE FROM messages WHERE id = ("
+            "SELECT id FROM messages WHERE session=? ORDER BY id DESC LIMIT 1)",
+            (self.session,),
+        )
+        self._conn.commit()
+
     def close(self) -> None:
         self._conn.close()
 

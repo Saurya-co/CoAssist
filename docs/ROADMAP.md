@@ -30,14 +30,19 @@ Every milestone ends **runnable**. No milestone depends on paid services.
 - [x] Smoke tests: `uv run python eval/smoke_m1.py` (34 checks, offline) + live OpenRouter run
       (5 tool calls, self-corrected tool errors, multi-step)
 
-## M2 — Quota scheduler + efficiency
+## M2 — Quota scheduler + efficiency ✅ (2026-11-23)
 
-- [ ] SQLite quota ledger: per-provider RPM/TPM/daily counters, persisted
-- [ ] Capability match + ranking: latency history → quota health → quality tier
-- [ ] Instant failover on 429/5xx, cooldowns, self-correction from real rate headers
-- [ ] Exact + semantic cache (semantic needs local embeddings — may pull M3 dep forward)
-- [ ] `/status` live quota view, `/cost` per-session report
-- [ ] Escalation: stronger free model ONCE on verification failure
+- [x] SQLite quota ledger (`data/ledger.db`): RPM / rolling-24h counters, latency history,
+      token usage, persisted cooldowns, provider-reported rate state
+- [x] Ranking: capability filter → latency (avg TTFT) → quota health → tier → config order
+- [x] Instant failover on 429/5xx/auth, cooldowns (retry-after honored), header self-correction
+      (`rate_state` with reset expiry — stale `remaining=0` never deadlocks)
+- [x] Exact cache (full input state hash) + semantic cache (pure-Python hashing embedder v2,
+      threshold 0.75; single-turn, tool-free answers only)
+- [x] Escalation: stronger free model ONCE on verification failure (mechanism + tests)
+- [x] `/status` live quota view, `/cost` session efficiency report ($0 visible)
+- [x] Smoke tests: `uv run python eval/smoke_m2.py` (56 checks, offline) + live verification
+      (exact cache hit = 0 API calls; ledger counters; session report)
 
 ## M3 — Study subsystem: RAG + pedagogy
 

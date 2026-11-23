@@ -17,6 +17,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from core.agent import Agent
+from core.config import ProviderConfig
 from core.memory import Memory, _sanitize
 from core.providers.base import Message, Provider, TextDelta, ToolCall, ToolCallsDone
 from core.tools import build_default_registry
@@ -52,6 +53,18 @@ class MockProvider(Provider):
         self.script = script
         self.turns = 0
         self.seen_tools: list[list[dict]] = []
+        self.cfg = ProviderConfig(
+            name="mock",
+            enabled=True,
+            base_url="http://mock",
+            env_key="MOCK_KEY",
+            signup_url="",
+            default_model="mock-model",
+        )
+        self.last_rate_info = None
+        self.last_latency_ms = 5.0
+        self.last_ttft_ms = 2.0
+        self.last_usage = {"prompt_tokens": 1, "completion_tokens": 1}
 
     def configured(self) -> bool:
         return True
@@ -70,11 +83,20 @@ class MockScheduler:
     def __init__(self, provider):
         self._p = provider
 
-    def candidates(self):
+    def candidates(self, required_caps=None):
         return [self._p]
 
-    def pick(self):
+    def pick(self, required_caps=None):
         return self._p
+
+    def report_success(self, *args, **kwargs):
+        pass
+
+    def report_failure(self, *args, **kwargs):
+        pass
+
+    def escalation_target(self, *args, **kwargs):
+        return None
 
 
 # ---------------------------------------------------------------------- tests

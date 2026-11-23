@@ -9,8 +9,9 @@ Efficiency is measured in **quota, tokens, and latency** — not dollars.
 
 ## Status
 
-🚧 **M1 complete** — agent loop + tools (SymPy, pint, sandboxed Python, files)
-+ SQLite memory. See [docs/ROADMAP.md](docs/ROADMAP.md) for what's next.
+🚧 **M2 complete** — quota-aware scheduler + SQLite quota ledger, instant 429
+failover with header self-correction, exact + semantic cache, `/status` live quota
+view and `/cost` session report. See [docs/ROADMAP.md](docs/ROADMAP.md) for what's next.
 
 ## Quickstart
 
@@ -32,8 +33,10 @@ uv run python -m cli.main
 
 (`uv run agentic` also works on machines without Smart App Control.)
 
-In the CLI: `/keys` (onboarding status), `/model` (list/switch free models),
-`/status` (provider health), `/help`, `/exit`.
+In the CLI: `/cost` (session efficiency: tokens, latency, cache hit rate, $0),
+`/status` (quota ledger: RPM/daily usage, header-reported remaining, health,
+cooldowns), `/keys` (onboarding status), `/model` (list/switch free models),
+`/tools`, `/help`, `/exit`.
 
 ## The $0 guarantee
 

@@ -11,6 +11,7 @@ Gemini is not OpenAI-compatible:
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import Iterator
 
 import httpx
@@ -109,6 +110,10 @@ class GeminiProvider(Provider):
 
         payload = to_gemini_payload(messages, tools)
         calls: list[ToolCall] = []
+        self.last_latency_ms = None
+        self.last_ttft_ms = None
+        self.last_usage = None
+        t0 = time.monotonic()
         try:
             with self._client.stream(
                 "POST",
@@ -142,13 +147,23 @@ class GeminiProvider(Provider):
                         raise ProviderError(
                             f"{self.name}: stream error: {obj['error']}"
                         )
+                    meta = obj.get("usageMetadata")
+                    if meta:
+                        self.last_usage = {
+                            "prompt_tokens": meta.get("promptTokenCount"),
+                            "completion_tokens": meta.get("candidatesTokenCount"),
+                        }
                     for cand in obj.get("candidates", []):
                         for part in (cand.get("content") or {}).get("parts", []):
                             text = part.get("text")
                             if text:
+                                if self.last_ttft_ms is None:
+                                    self.last_ttft_ms = (time.monotonic() - t0) * 1000
                                 yield TextDelta(text)
                             fc = part.get("functionCall")
                             if fc:
+                                if self.last_ttft_ms is None:
+                                    self.last_ttft_ms = (time.monotonic() - t0) * 1000
                                 args = fc.get("arguments") or {}
                                 if not isinstance(args, dict):
                                     try:
@@ -164,6 +179,15 @@ class GeminiProvider(Provider):
                                 )
         except httpx.HTTPError as exc:
             raise ProviderError(f"{self.name}: network error: {exc}") from exc
+        finally:
+            self.last_latency_ms = (time.monotonic() - t0) * 1000
+            if self.last_ttft_ms is None:
+                self.last_ttft_ms = self.last_latency_ms
+            if self.last_usage is None:
+                self.last_usage = {
+                    "prompt_tokens": sum(len(m.content) for m in messages) // 4,
+                    "completion_tokens": None,
+                }
 
         if calls:
             yield ToolCallsDone(calls)

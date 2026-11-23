@@ -1,12 +1,20 @@
-"""Agent core — M1: plan → act → observe → verify → answer.
+"""Agent core — M2: quota-aware turns, caching, verify-once escalation.
 
-One loop, hard step budget, typed tools. Each step streams the model's text
-via callbacks; when the model invokes tools they run (in parallel), results
-go back into the conversation, and the loop continues until the model answers
-without tools or the step budget is exhausted.
+Loop: plan → act → observe → verify → answer, hard step budget.
 
-Failover: each turn tries configured providers in scheduler order; a provider
-that already emitted text is not retried (would duplicate UI output).
+Per turn:
+- candidate providers come from the quota scheduler (ranked, cooldowns applied)
+- outcome is reported back to the ledger (latency, tokens, rate headers, errors)
+- on error: instant failover to the next candidate (unless text already streamed)
+
+Caching (if a Cache is wired):
+- exact hit on the full input state → replay with zero API calls
+- semantic hit on a similar single-turn question → replay
+- only verified, non-budget-exhausted answers are stored; semantic storage is
+  limited to single-turn answers that used no tools (safe to replay)
+
+Verification (study modes, M3+): pass `verify`; on failure escalate ONCE to a
+stronger free model, verify again, and never loop further.
 """
 
 from __future__ import annotations
@@ -15,10 +23,12 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
+from .cache import Cache, exact_key
 from .memory import Memory
 from .providers.base import (
     AuthError,
     Message,
+    Provider,
     ProviderError,
     RateLimitError,
     TextDelta,
@@ -55,6 +65,12 @@ class AgentResult:
     steps: int
     tool_calls: list[str] = field(default_factory=list)
     budget_exhausted: bool = False
+    cached: bool = False
+    escalated: bool = False
+    verified: bool | None = None
+    verify_reason: str | None = None
+    provider: str | None = None
+    model: str | None = None
 
 
 class Agent:
@@ -64,6 +80,7 @@ class Agent:
         tools: ToolRegistry,
         memory: Memory,
         step_budget: int = 8,
+        cache: Cache | None = None,
         on_text: Callable[[str], None] | None = None,
         on_tool: Callable[[str, dict], None] | None = None,
         on_tool_done: Callable[[str, str], None] | None = None,
@@ -73,6 +90,7 @@ class Agent:
         self.tools = tools
         self.memory = memory
         self.step_budget = step_budget
+        self.cache = cache
         self.on_text = on_text
         self.on_tool = on_tool
         self.on_tool_done = on_tool_done
@@ -81,34 +99,52 @@ class Agent:
     # ------------------------------------------------------------------ turns
 
     def _turn(
-        self, history: list[Message], model_by_provider: dict[str, str]
-    ) -> tuple[str, list[ToolCall]]:
-        """Run one model turn. Returns (text, tool_calls).
-
-        Failover to the next provider only while nothing has been streamed yet.
-        """
-        candidates = self.scheduler.candidates()
+        self,
+        history: list[Message],
+        model_by_provider: dict[str, str],
+        force: tuple[Provider, str | None] | None = None,
+        with_tools: bool = True,
+    ) -> tuple[str, list[ToolCall], Provider, str]:
+        """Run one model turn. Returns (text, tool_calls, provider, model)."""
+        if force is not None:
+            forced_provider, forced_model = force
+            candidates = [forced_provider] if forced_provider.configured() else []
+        else:
+            candidates = self.scheduler.candidates({"tools"} if with_tools else None)
         if not candidates:
-            raise ProviderError("no API keys configured — run /keys")
+            raise ProviderError(
+                "no provider available (no keys, all cooling down, or quota exhausted)"
+            )
+
+        tools = self.tools.schemas() if with_tools else None
         last_error: Exception | None = None
         for provider in candidates:
+            if force is not None and provider is force[0] and force[1]:
+                model = force[1]
+            else:
+                model = model_by_provider.get(provider.name)
+            effective_model = model or provider.cfg.default_model  # type: ignore[attr-defined]
             text_parts: list[str] = []
             calls: list[ToolCall] = []
             try:
-                events = provider.stream_turn(
-                    history,
-                    model=model_by_provider.get(provider.name),
-                    tools=self.tools.schemas(),
-                )
-                for event in events:
+                for event in provider.stream_turn(history, model=model, tools=tools):
                     if isinstance(event, TextDelta):
                         text_parts.append(event.text)
                         if self.on_text:
                             self.on_text(event.text)
                     elif isinstance(event, ToolCallsDone):
                         calls = event.calls
-                return "".join(text_parts), calls
+                self.scheduler.report_success(
+                    provider,
+                    effective_model,
+                    provider.last_latency_ms,  # type: ignore[attr-defined]
+                    provider.last_ttft_ms,  # type: ignore[attr-defined]
+                    provider.last_rate_info,  # type: ignore[attr-defined]
+                    provider.last_usage,  # type: ignore[attr-defined]
+                )
+                return "".join(text_parts), calls, provider, effective_model
             except (RateLimitError, AuthError, ProviderError) as exc:
+                self.scheduler.report_failure(provider, effective_model, exc)
                 last_error = exc
                 if text_parts:
                     break  # retrying would duplicate streamed text in the UI
@@ -132,34 +168,31 @@ class Agent:
         with ThreadPoolExecutor(max_workers=4) as pool:
             return list(pool.map(one, calls))
 
-    # -------------------------------------------------------------------- run
+    # ------------------------------------------------------------- step loop
 
-    def run(
-        self, history: list[Message], user_text: str, model_by_provider: dict[str, str] | None = None
+    def _execute_loop(
+        self,
+        history: list[Message],
+        model_by_provider: dict[str, str],
+        force: tuple[Provider, str | None] | None = None,
     ) -> AgentResult:
-        model_by_provider = model_by_provider or {}
-        user_msg = Message("user", user_text)
-        history.append(user_msg)
-        self.memory.append(user_msg)
-
         tool_names: list[str] = []
         for step in range(1, self.step_budget + 1):
-            text, calls = self._turn(history, model_by_provider)
+            text, calls, provider, model = self._turn(
+                history, model_by_provider, force=force
+            )
 
             if calls:
-                if text:
-                    assistant = Message("assistant", text, tool_calls=calls)
-                else:
-                    assistant = Message("assistant", "", tool_calls=calls)
+                assistant = Message("assistant", text, tool_calls=calls)
                 history.append(assistant)
                 self.memory.append(assistant)
-
-                results = self._execute(calls)
-                for res in results:
+                for res in self._execute(calls):
                     tool_names.append(res.name)
-                    content = res.content[:MAX_TOOL_CHARS]
                     tool_msg = Message(
-                        "tool", content, tool_call_id=res.id, name=res.name
+                        "tool",
+                        res.content[:MAX_TOOL_CHARS],
+                        tool_call_id=res.id,
+                        name=res.name,
                     )
                     history.append(tool_msg)
                     self.memory.append(tool_msg)
@@ -169,21 +202,113 @@ class Agent:
             history.append(final)
             self.memory.append(final)
             return AgentResult(
-                text=text, steps=step, tool_calls=tool_names, budget_exhausted=False
+                text=text,
+                steps=step,
+                tool_calls=tool_names,
+                provider=provider.name,
+                model=model,
             )
 
-        # Budget exhausted: ask once more with tools stripped so we get prose.
+        # Budget exhausted: one final turn without tools so we get prose.
         try:
-            text, _ = self._turn(history, model_by_provider)
+            text, _, provider, model = self._turn(
+                history, model_by_provider, force=force, with_tools=False
+            )
+            note = "\n\n[step budget exhausted — answer may be incomplete]"
+            final = Message("assistant", (text or "") + note)
+            history.append(final)
+            self.memory.append(final)
+            return AgentResult(
+                text=(text or "") + note,
+                steps=self.step_budget,
+                tool_calls=tool_names,
+                budget_exhausted=True,
+                provider=provider.name,
+                model=model,
+            )
         except ProviderError as exc:
-            text = f"[step budget exhausted and final turn failed: {exc}]"
-        note = "\n\n[step budget exhausted — answer may be incomplete]"
-        final = Message("assistant", (text or "") + note)
-        history.append(final)
-        self.memory.append(final)
-        return AgentResult(
-            text=(text or "") + note,
-            steps=self.step_budget,
-            tool_calls=tool_names,
-            budget_exhausted=True,
-        )
+            note = f"\n\n[step budget exhausted; final turn failed: {exc}]"
+            final = Message("assistant", note)
+            history.append(final)
+            self.memory.append(final)
+            return AgentResult(
+                text=note,
+                steps=self.step_budget,
+                tool_calls=tool_names,
+                budget_exhausted=True,
+            )
+
+    # -------------------------------------------------------------------- run
+
+    def run(
+        self,
+        history: list[Message],
+        user_text: str,
+        model_by_provider: dict[str, str] | None = None,
+        verify: Callable[[str], tuple[bool, str]] | None = None,
+    ) -> AgentResult:
+        model_by_provider = model_by_provider or {}
+        user_msg = Message("user", user_text)
+        history.append(user_msg)
+        self.memory.append(user_msg)
+
+        is_fresh = sum(1 for m in history if m.role == "user") == 1
+        cache_key = exact_key(SYSTEM_PROMPT, history) if self.cache else None
+
+        # 1) cache lookup — a hit costs zero API calls
+        if self.cache is not None and cache_key is not None:
+            hit = self.cache.exact_get(cache_key)
+            if hit is None and is_fresh:
+                hit = self.cache.semantic_get(user_text)
+            if hit is not None:
+                assistant = Message("assistant", hit)
+                history.append(assistant)
+                self.memory.append(assistant)
+                return AgentResult(text=hit, steps=0, cached=True)
+
+        # 2) the loop
+        result = self._execute_loop(history, model_by_provider)
+
+        # 3) verification + ONE escalation on failure
+        verified: bool | None = None
+        reason: str | None = None
+        if verify is not None:
+            ok, reason = verify(result.text)
+            verified = ok
+            if not ok:
+                esc = self.scheduler.escalation_target(
+                    result.provider, result.model, {"tools"}
+                )
+                if esc is not None:
+                    if self.on_error:
+                        self.on_error(
+                            f"verification failed ({reason}) — escalating once to "
+                            f"{esc[0].name}{' · ' + esc[1] if esc[1] else ''}"
+                        )
+                    esc_provider, esc_model = esc
+                    if history and history[-1].role == "assistant":
+                        history.pop()
+                        self.memory.pop_last()
+                    result = self._execute_loop(
+                        history,
+                        model_by_provider,
+                        force=(esc_provider, esc_model),
+                    )
+                    result.escalated = True
+                    ok2, reason2 = verify(result.text)
+                    verified = ok2
+                    reason = None if ok2 else reason2
+        result.verified = verified
+        result.verify_reason = reason
+
+        # 4) cache only trustworthy answers
+        if (
+            self.cache is not None
+            and cache_key is not None
+            and not result.budget_exhausted
+            and verified is not False
+        ):
+            self.cache.exact_put(cache_key, result.text)
+            if is_fresh and not result.tool_calls:
+                self.cache.semantic_put(user_text, result.text)
+        return result

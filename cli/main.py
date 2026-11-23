@@ -1,6 +1,6 @@
-"""Agentic AI CLI — M1: streaming agent chat with tools.
+"""Agentic AI CLI — M2: quota-aware agent chat with caching.
 
-Commands: /tools /keys /model /status /clear /help /exit
+Commands: /cost /tools /keys /model /status /clear /help /exit
 Study modes (tutor/solve/quiz/plan) arrive in M3–M4.
 """
 
@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 from pathlib import Path
 
 from rich.console import Console
@@ -22,6 +23,7 @@ for _stream in (sys.stdout, sys.stderr):
         pass
 
 from core.agent import Agent
+from core.cache import Cache
 from core.config import load_config
 from core.memory import Memory
 from core.providers import (
@@ -31,17 +33,19 @@ from core.providers import (
     RateLimitError,
     build_providers,
 )
+from core.quota import QuotaLedger
 from core.scheduler import Scheduler
 from core.tools import build_default_registry
 
 console = Console()
 
 HELP = """\
+[bold]/cost[/]            session efficiency report (tokens, latency, cache, $0)
 [bold]/tools[/]           list registered tools
 [bold]/keys[/]            show provider key status + signup links
 [bold]/model[/]           list free models for the active provider
 [bold]/model <id>[/]      switch model (free models only)
-[bold]/status[/]          provider health + $0 guard state
+[bold]/status[/]          quota ledger + cooldowns + cache state
 [bold]/clear[/]           reset conversation history (persisted)
 [bold]/help[/]            this help
 [bold]/exit[/]            quit (Ctrl+C also works)"""
@@ -51,20 +55,31 @@ class ChatApp:
     def __init__(self):
         self.config = load_config()
         self.providers = build_providers(self.config)
-        self.scheduler = Scheduler(self.providers, self.config.scheduler_order)
         self.model_overrides: dict[str, str] = {}
         self.config.workspace.mkdir(parents=True, exist_ok=True)
 
-        self.registry = build_default_registry(self.config.workspace)
-        self.memory = Memory(Path("data") / "memory.db")
+        state_dir = Path("data")
+        self.ledger = QuotaLedger(state_dir / "ledger.db")
+        self.cache = Cache(state_dir / "cache.db", self.config.cache_cfg)
+        self.scheduler = Scheduler(
+            self.providers,
+            self.config.scheduler_order,
+            self.ledger,
+            self.config.scheduler_cfg,
+            provider_cfgs=self.config.providers,
+        )
+        self.memory = Memory(state_dir / "memory.db")
         self.history = self.memory.recent(self.config.history_window)
+        self.session_start = time.time()
 
+        self.registry = build_default_registry(self.config.workspace)
         self._stream_open = False
         self.agent = Agent(
             scheduler=self.scheduler,
             tools=self.registry,
             memory=self.memory,
             step_budget=self.config.step_budget,
+            cache=self.cache,
             on_text=self._on_text,
             on_tool=self._on_tool,
             on_tool_done=self._on_tool_done,
@@ -110,7 +125,7 @@ class ChatApp:
         )
 
     def banner(self) -> None:
-        active = self.active()
+        active = self.scheduler.pick({"tools"})
         if active:
             subtitle = (
                 f"[green]active:[/] {active.name} · {self.model_for(active)}   "
@@ -120,7 +135,7 @@ class ChatApp:
             subtitle = "[yellow]no API keys configured — run /keys for onboarding[/]"
         console.print(
             Panel(
-                "[bold]Agentic AI[/] [dim]M1 — agent + tools[/]\n" + subtitle,
+                "[bold]Agentic AI[/] [dim]M2 — quota-aware agent + cache[/]\n" + subtitle,
                 border_style="cyan",
             )
         )
@@ -163,26 +178,43 @@ class ChatApp:
         )
 
     def show_status(self) -> None:
-        table = Table(
-            title="Status (quota ledger arrives in M2)", border_style="cyan"
-        )
+        rows = self.scheduler.status_rows()
+        table = Table(title="Quota ledger (M2)", border_style="cyan")
         table.add_column("Provider")
         table.add_column("Key")
-        table.add_column("Model")
-        table.add_column("Last rate info")
-        for name in self.scheduler.order:
-            p = self.providers[name]
-            info = getattr(p, "last_rate_info", None)
-            rate = "—"
-            if info and info.remaining_requests is not None:
-                rate = f"{info.remaining_requests} requests left"
+        table.add_column("RPM")
+        table.add_column("Today")
+        table.add_column("Hdr left")
+        table.add_column("Health")
+        table.add_column("Avg TTFT")
+        table.add_column("Cooldown")
+        for row in rows:
+            rpm = (
+                f"{row['rpm_now']}/{row['rpm_limit']}"
+                if row["rpm_limit"]
+                else str(row["rpm_now"])
+            )
+            daily = (
+                f"{row['daily_now']}/{row['daily_limit']}"
+                if row["daily_limit"]
+                else str(row["daily_now"])
+            )
+            cooldown = (
+                f"[yellow]{row['cooldown']:.0f}s[/]" if row["cooldown"] > 0 else "—"
+            )
+            ttft = f"{row['avg_ttft']:.0f} ms" if row["avg_ttft"] else "—"
             table.add_row(
-                name,
-                "[green]✓[/]" if p.configured() else "[yellow]missing[/]",
-                self.model_for(p),
-                rate,
+                row["provider"],
+                "[green]✓[/]" if row["configured"] else "[yellow]missing[/]",
+                rpm,
+                daily,
+                str(row["remaining_hdr"]) if row["remaining_hdr"] is not None else "—",
+                f"{row['health'] * 100:.0f}%",
+                ttft,
+                cooldown,
             )
         console.print(table)
+        stats = self.cache.stats()
         guard = (
             "[red]OFF — paid models allowed[/]"
             if self.config.allow_paid
@@ -190,8 +222,44 @@ class ChatApp:
         )
         console.print(
             f"$0 guard: {guard}   step budget: {self.config.step_budget}   "
-            f"history: {len(self.history)} msgs (window {self.config.history_window})   "
-            f"tools: {len(self.registry.names())}"
+            f"history: {len(self.history)} msgs   tools: {len(self.registry.names())}"
+        )
+        console.print(
+            f"cache: {stats['exact_entries']} exact · {stats['semantic_entries']} semantic "
+            f"· this session: {stats['session_hits']} hits / "
+            f"{stats['session_hits'] + stats['session_misses']} lookups"
+        )
+
+    def show_cost(self) -> None:
+        stats = self.scheduler.ledger.session_stats(self.session_start)
+        table = Table(title="Session efficiency report ($0 by design)", border_style="cyan")
+        table.add_column("Provider")
+        table.add_column("OK")
+        table.add_column("Failed")
+        table.add_column("Tokens in")
+        table.add_column("Tokens out")
+        table.add_column("Avg TTFT")
+        for provider, d in sorted(stats.items()):
+            avg = f"{d['ttft_sum'] / d['ttft_n']:.0f} ms" if d["ttft_n"] else "—"
+            table.add_row(
+                provider,
+                str(d["ok"]),
+                str(d["failed"]),
+                str(d["prompt_tokens"]),
+                str(d["completion_tokens"]),
+                avg,
+            )
+        console.print(table)
+        cache_stats = self.cache.stats()
+        total = cache_stats["session_hits"] + cache_stats["session_misses"]
+        rate = f"{cache_stats['session_hits'] / total * 100:.0f}%" if total else "—"
+        console.print(
+            f"cache: {cache_stats['session_hits']} hits / {total} lookups ({rate} hit rate) "
+            f"· API calls avoided: {cache_stats['session_hits']}"
+        )
+        console.print(
+            "[green]cost: $0.00[/] — free-tier models only "
+            f"(paid models {'ALLOWED' if self.config.allow_paid else 'blocked'})"
         )
 
     def show_models(self, arg: str | None) -> None:
@@ -226,16 +294,23 @@ class ChatApp:
     # --------------------------------------------------------------------- chat
 
     def chat(self, text: str) -> None:
-        if not self.scheduler.candidates():
-            console.print("[yellow]No API keys configured — run /keys.[/]")
+        if not self.scheduler.candidates({"tools"}):
+            console.print(
+                "[yellow]No provider available (no keys, cooling down, or quota exhausted).[/]"
+            )
             return
-        active = self.active()
+        active = self.scheduler.pick({"tools"})
         if active:
             console.print(f"[dim]{active.name} · {self.model_for(active)}[/]")
         try:
-            self.agent.run(
+            result = self.agent.run(
                 self.history, text, model_by_provider=self.model_overrides
             )
+            if result.cached:
+                console.print("[dim](cached — 0 API calls)[/]")
+                console.print(result.text, markup=False, highlight=False)
+            elif result.budget_exhausted:
+                console.print("[yellow](step budget exhausted)[/]")
         except KeyboardInterrupt:
             console.print("\n[yellow]interrupted[/]")
         except ProviderError as exc:
@@ -268,6 +343,8 @@ class ChatApp:
                     self.show_keys()
                 elif command == "status":
                     self.show_status()
+                elif command == "cost":
+                    self.show_cost()
                 elif command == "model":
                     self.show_models(arg or None)
                 elif command == "clear":
@@ -279,6 +356,8 @@ class ChatApp:
                 continue
             self.chat(text)
         self.memory.close()
+        self.ledger.close()
+        self.cache.close()
         for p in self.providers.values():
             p.close()
         console.print("[dim]bye[/]")

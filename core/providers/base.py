@@ -112,6 +112,11 @@ class Provider(ABC):
 
     name: str = "base"
 
+    # Populated by stream_turn on every call (read by the scheduler/ledger).
+    last_latency_ms: float | None = None  # total stream duration
+    last_ttft_ms: float | None = None  # time to first text/token
+    last_usage: dict | None = None  # {"prompt_tokens", "completion_tokens"}
+
     @abstractmethod
     def configured(self) -> bool:
         """True if an API key is present."""

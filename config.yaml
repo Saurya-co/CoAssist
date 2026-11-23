@@ -10,9 +10,21 @@ app:
   request_timeout: 120     # seconds per provider request
 
 scheduler:
-  # M0: first *configured* provider in this order wins.
-  # M2: replaced by quota-aware ranking (latency history -> quota health -> quality).
+  # M2: quota-aware ranking (latency -> quota health -> tier), cooldowns, failover.
+  # This order breaks ties and is the /status display order.
   order: [openrouter, groq, gemini]
+  cooldown_429: 30          # seconds after a 429 (overridden by retry-after header)
+  cooldown_5xx: 10          # seconds after server/network errors
+  cooldown_auth: 600        # seconds after 401/403 (bad key — back off long)
+  latency_window: 20        # recent requests used for avg latency ranking
+  unknown_latency_ms: 800   # optimistic default so untried providers get a chance
+  rpm_safety_margin: 0.9    # stop calling a provider at 90% of its configured RPM
+
+cache:
+  exact: true               # identical conversation -> replay, zero API calls
+  semantic: true            # similar question -> replay (pure-Python embedder)
+  threshold: 0.75           # cosine similarity for semantic hits (hashing embedder)
+  max_entries: 2000         # per cache table, oldest pruned
 
 agent:
   workspace: workspace        # sandbox root for python_exec + file_tool
@@ -25,6 +37,9 @@ providers:
     env_key: OPENROUTER_API_KEY
     signup_url: https://openrouter.ai/keys
     default_model: nvidia/nemotron-3-ultra-550b-a55b:free
+    escalation_model: nvidia/nemotron-3.5-super-vl:free  # stronger/different model, used ONCE on verify failure
+    tier: 2                   # 1 = fast/cheap (preferred for normal turns), 2 = stronger
+    capabilities: [tools, long_context]
     # Fallback list; /model fetches the LIVE :free list from the API.
     models:
       - nvidia/nemotron-3-ultra-550b-a55b:free
@@ -41,6 +56,9 @@ providers:
     env_key: GROQ_API_KEY
     signup_url: https://console.groq.com/keys
     default_model: llama-3.3-70b-versatile
+    escalation_model: llama-3.3-70b-versatile
+    tier: 1
+    capabilities: [tools]
     models:
       - llama-3.3-70b-versatile
       - qwen/qwen3-32b
@@ -55,6 +73,9 @@ providers:
     env_key: GEMINI_API_KEY
     signup_url: https://aistudio.google.com/apikey
     default_model: gemini-2.5-flash
+    escalation_model: gemini-2.5-flash
+    tier: 2
+    capabilities: [tools, long_context]
     models:
       - gemini-2.5-flash
       - gemini-2.5-flash-lite

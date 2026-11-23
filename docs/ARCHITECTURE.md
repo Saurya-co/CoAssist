@@ -41,7 +41,7 @@
 └─────────────────────────────────────────────────────────────┘
 ```
 
-## Scheduler logic (target design, M2)
+## Scheduler logic (implemented in M2)
 
 ```
 request → classify (capability needed, difficulty, size)
@@ -55,7 +55,7 @@ request → classify (capability needed, difficulty, size)
 - **`/status`**: live view of quota remaining, cooldowns, latency stats.
 - **Hard $0 guard**: paid models config-locked off; cost report always visible.
 
-## What exists today (M0)
+## What exists today (M2)
 
 | Component | File(s) | State |
 |---|---|---|
@@ -65,16 +65,17 @@ request → classify (capability needed, difficulty, size)
 | OpenRouter adapter | `core/providers/openrouter.py` | ✅ `:free`-only guard, live free-model listing |
 | Groq adapter | `core/providers/groq.py` | ✅ via shared layer |
 | Gemini adapter | `core/providers/gemini.py` | ✅ native REST SSE, `functionDeclarations`/`functionCall`/`functionResponse` mapping |
-| Scheduler | `core/scheduler.py` | 🚧 M0 stub: first configured provider in config order; one-shot failover on error. Full quota scheduler in M2. |
+| Scheduler | `core/scheduler.py` | ✅ M2: capability filter, latency/quota/tier ranking, cooldowns, failover reporting, escalation target |
+| Quota ledger | `core/quota.py` | ✅ SQLite: RPM/24h counters, TTFT history, token usage, cooldowns, header rate state |
+| Cache | `core/cache.py` | ✅ Exact (input-state hash) + semantic (pluggable embedder, pure-Python default) |
 | Tool registry | `core/tools/registry.py` | ✅ Typed `ToolSpec`, JSON schemas, error-normalizing `execute()`, shared context injection |
 | Tools | `core/tools/{sympy,unit,exec,files}_tool.py` | ✅ 4 tools, 12 actions — see ROADMAP M1 |
-| Agent loop | `core/agent.py` | ✅ Step budget, parallel tool execution, provider failover, budget-exhaustion fallback |
+| Agent loop | `core/agent.py` | ✅ Step budget, parallel tools, failover reporting, cache integration, verify-once escalation |
 | Memory | `core/memory.py` | ✅ SQLite persistence, windowed load, `_sanitize` for API-valid history |
-| CLI | `cli/main.py` | ✅ streaming agent chat, `/tools` `/keys` `/model` `/status` `/clear` `/help` |
-| Quota ledger + cache | `core/quota.py`, `core/cache.py` | ⬜ M2 |
+| CLI | `cli/main.py` | ✅ streaming chat, `/cost` `/tools` `/keys` `/model` `/status` `/clear` `/help` |
 | Study subsystem | `study/` | ⬜ M3–M4 |
 | EE tools | `ee/` | ⬜ M4 |
-| Eval suite | `eval/` | ⬜ M5 (smoke tests exist: `eval/smoke_m0.py`, `eval/smoke_m1.py`) |
+| Eval suite | `eval/` | ⬜ M5 (smoke tests: `eval/smoke_m0.py`, `eval/smoke_m1.py`, `eval/smoke_m2.py`) |
 
 ## Key interfaces
 
@@ -89,9 +90,12 @@ class Provider(ABC):
     name: str
     def configured(self) -> bool: ...          # key present?
     def list_models(self) -> list[str]: ...    # free models only
-    def stream_chat(self, messages: list[Message],
-                    model: str | None = None) -> Iterator[str]: ...
+    def stream_turn(self, messages: list[Message],
+                    model: str | None = None,
+                    tools: list[dict] | None = None) -> Iterator[Event]:
+        ...                                    # TextDelta · ToolCallsDone
     last_rate_info: RateInfo | None            # captured from response headers
+    last_latency_ms / last_ttft_ms / last_usage  # fed to the quota ledger
 ```
 
 All adapters raise typed errors (`RateLimitError` with `retry_after`, `AuthError`,
@@ -103,4 +107,7 @@ All adapters raise typed errors (`RateLimitError` with `retry_after`, `AuthError
 2. **Paid models** are rejected in the adapter before any network call when `allow_paid: false`.
 3. **Study material** is chunked and embedded locally; only top-k relevant chunks ever reach
    an API request (M3+).
-4. **Every provider response** updates rate info now; from M2 it also updates the quota ledger.
+4. **Every provider response** updates the quota ledger (latency, tokens, rate headers);
+   failures persist cooldowns so scheduling self-corrects across sessions.
+5. **Cached answers** are replayed only from verified, non-budget-exhausted turns;
+   semantic hits are limited to fresh single-turn answers that used no tools.

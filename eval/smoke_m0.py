@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from core.config import load_config
 from core.providers import AuthError, ProviderError, build_providers
+from core.quota import QuotaLedger
 from core.scheduler import Scheduler
 
 PASS = 0
@@ -37,8 +38,19 @@ def main() -> None:
     providers = build_providers(config)
     check("adapters built", set(providers) == {"openrouter", "groq", "gemini"})
 
-    scheduler = Scheduler(providers, config.scheduler_order)
-    configured = scheduler.configured()
+    import tempfile
+
+    ledger = QuotaLedger(Path(tempfile.mkdtemp(prefix="agentic_m0_")) / "l.db")
+    scheduler = Scheduler(
+        providers,
+        config.scheduler_order,
+        ledger,
+        config.scheduler_cfg,
+        provider_cfgs=config.providers,
+    )
+    configured = scheduler.configured() if hasattr(scheduler, "configured") else [
+        p for p in providers.values() if p.configured()
+    ]
     print(f"info  configured providers: {[p.name for p in configured] or 'none'}")
     if not configured:
         check("no-key pick() is None", scheduler.pick() is None)
