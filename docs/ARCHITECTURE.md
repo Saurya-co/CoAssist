@@ -1,0 +1,103 @@
+# ARCHITECTURE
+
+## System overview
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                     CLI (rich terminal)                     │
+│   chat · study modes · /status · /keys · /cost · /model     │
+└──────────────────────────┬──────────────────────────────────┘
+                           │
+┌──────────────────────────▼──────────────────────────────────┐
+│                      AGENT CORE                             │
+│   plan → act (parallel tools) → observe → verify → answer   │
+│   step budget · streaming · session memory (SQLite)         │
+└───────┬──────────────────────────────┬──────────────────────┘
+        │                              │
+┌───────▼────────────┐   ┌─────────────▼─────────────────────┐
+│  QUOTA SCHEDULER   │   │         TOOL REGISTRY             │
+│  capability match  │   │  sympy_solver · unit_check (pint) │
+│  quota ledger      │   │  python_exec (sandboxed) · files  │
+│  cooldowns/failover│   │  phasor_tool · plotter · rag_search│
+│  latency history   │   │  web_search (later) · circuit_sim │
+└───────┬────────────┘   └───────────────────────────────────┘
+        │
+┌───────▼─────────────────────────────────────────────────────┐
+│              PROVIDER POOL (free tiers, OSS clients)        │
+│  Google AI Studio · Groq · OpenRouter :free · Mistral free  │
+│  Cerebras/SambaNova free · GitHub Models · (optional local) │
+└─────────────────────────────────────────────────────────────┘
+
+┌─────────────────────────────────────────────────────────────┐
+│  STUDY SUBSYSTEM                                            │
+│  ingest (PDF→chunks→local embeddings→sqlite-vec)            │
+│  tutor (Socratic) · solve (verified worked solutions)       │
+│  quiz (SM-2 spaced repetition) · plan (syllabus→schedule)   │
+└─────────────────────────────────────────────────────────────┘
+
+┌─────────────────────────────────────────────────────────────┐
+│  EFFICIENCY LAYER: exact + semantic cache · context pruning │
+│  EVAL SUITE: accuracy / tokens / latency benchmarks         │
+└─────────────────────────────────────────────────────────────┘
+```
+
+## Scheduler logic (target design, M2)
+
+```
+request → classify (capability needed, difficulty, size)
+        → candidates = capable ∧ quota remaining ∧ not cooling down
+        → rank by: latency history → quota health → quality tier
+        → 429/5xx? mark cooldown, failover instantly
+        → verifier failed? escalate to stronger free model ONCE
+```
+
+- **Quota ledger** (SQLite): per-provider RPM/TPM/daily counters, persisted across sessions.
+- **`/status`**: live view of quota remaining, cooldowns, latency stats.
+- **Hard $0 guard**: paid models config-locked off; cost report always visible.
+
+## What exists today (M0)
+
+| Component | File(s) | State |
+|---|---|---|
+| Config loader | `core/config.py` | ✅ Loads `config.yaml` + `.env`, typed dataclasses |
+| Provider base | `core/providers/base.py` | ✅ `Message`, streaming interface, `RateLimitError`/`AuthError`, rate-header capture |
+| OpenAI-compatible layer | `core/providers/openai_compat.py` | ✅ Shared SSE streaming for OpenRouter + Groq |
+| OpenRouter adapter | `core/providers/openrouter.py` | ✅ `:free`-only guard, live free-model listing |
+| Groq adapter | `core/providers/groq.py` | ✅ via shared layer |
+| Gemini adapter | `core/providers/gemini.py` | ✅ native REST `streamGenerateContent` (SSE) |
+| Scheduler | `core/scheduler.py` | 🚧 M0 stub: first configured provider in config order; one-shot failover on error. Full quota scheduler in M2. |
+| CLI | `cli/main.py` | ✅ streaming chat, `/keys` `/model` `/status` `/clear` `/help` `/exit`; in-memory session history |
+| Agent loop + tools | `core/agent.py`, `core/tools/` | ⬜ M1 |
+| Quota ledger + cache | `core/quota.py`, `core/cache.py` | ⬜ M2 |
+| Study subsystem | `study/` | ⬜ M3–M4 |
+| EE tools | `ee/` | ⬜ M4 |
+| Eval suite | `eval/` | ⬜ M5 |
+
+## Key interfaces
+
+```python
+# core/providers/base.py
+@dataclass
+class Message:
+    role: str      # "system" | "user" | "assistant"
+    content: str
+
+class Provider(ABC):
+    name: str
+    def configured(self) -> bool: ...          # key present?
+    def list_models(self) -> list[str]: ...    # free models only
+    def stream_chat(self, messages: list[Message],
+                    model: str | None = None) -> Iterator[str]: ...
+    last_rate_info: RateInfo | None            # captured from response headers
+```
+
+All adapters raise typed errors (`RateLimitError` with `retry_after`, `AuthError`,
+`ProviderError`) so the scheduler can react without parsing strings.
+
+## Data flow invariants
+
+1. **Keys** only enter via environment (`.env` → `os.environ`); never logged, never in config.
+2. **Paid models** are rejected in the adapter before any network call when `allow_paid: false`.
+3. **Study material** is chunked and embedded locally; only top-k relevant chunks ever reach
+   an API request (M3+).
+4. **Every provider response** updates rate info now; from M2 it also updates the quota ledger.

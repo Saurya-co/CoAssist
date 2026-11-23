@@ -1,0 +1,59 @@
+# ============================================================================
+# Agentic AI — central configuration
+# Free-tier limits change frequently: every limit lives HERE, not in code.
+# From M2 the quota scheduler self-corrects these from actual 429 responses.
+# ============================================================================
+
+app:
+  allow_paid: false        # HARD $0 GUARD — paid models unreachable unless explicitly true
+  step_budget: 8           # max agent steps per task (enforced from M1)
+  request_timeout: 120     # seconds per provider request
+
+scheduler:
+  # M0: first *configured* provider in this order wins.
+  # M2: replaced by quota-aware ranking (latency history -> quota health -> quality).
+  order: [openrouter, groq, gemini]
+
+providers:
+  openrouter:
+    enabled: true
+    base_url: https://openrouter.ai/api/v1
+    env_key: OPENROUTER_API_KEY
+    signup_url: https://openrouter.ai/keys
+    default_model: nvidia/nemotron-3-ultra-550b-a55b:free
+    # Fallback list; /model fetches the LIVE :free list from the API.
+    models:
+      - nvidia/nemotron-3-ultra-550b-a55b:free
+      - google/gemma-4-31b-it:free
+      - nvidia/nemotron-3.5-lightning:free
+      - inclusionai/ling-3.2-flash:free
+    quota:
+      requests_per_minute: 20
+      requests_per_day: 50
+
+  groq:
+    enabled: true
+    base_url: https://api.groq.com/openai/v1
+    env_key: GROQ_API_KEY
+    signup_url: https://console.groq.com/keys
+    default_model: llama-3.3-70b-versatile
+    models:
+      - llama-3.3-70b-versatile
+      - qwen/qwen3-32b
+      - meta-llama/llama-4-scout-17b-16e-instruct
+    quota:
+      requests_per_minute: 30
+      requests_per_day: 1000
+
+  gemini:
+    enabled: true
+    base_url: https://generativelanguage.googleapis.com/v1beta
+    env_key: GEMINI_API_KEY
+    signup_url: https://aistudio.google.com/apikey
+    default_model: gemini-2.5-flash
+    models:
+      - gemini-2.5-flash
+      - gemini-2.5-flash-lite
+    quota:
+      requests_per_minute: 10
+      requests_per_day: 250

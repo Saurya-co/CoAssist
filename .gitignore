@@ -1,0 +1,32 @@
+# Secrets — never commit keys
+.env
+
+# Local data (memory, quota ledger, cache, embeddings)
+*.db
+*.db-journal
+*.sqlite
+*.sqlite3
+data/
+cache/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+dist/
+build/
+
+# uv / tooling
+.uv/
+.pytest_cache/
+.ruff_cache/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Eval artifacts (results are committed selectively)
+eval/runs/
