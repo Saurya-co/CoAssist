@@ -34,3 +34,7 @@ Thumbs.db
 # Eval artifacts (results are committed selectively)
 eval/runs/
 eval/results/
+
+# Scheduler-tuning output (regenerate with: uv run python eval/tune_scheduler.py)
+eval/tuning_report.md
+eval/tuning_proposal.json

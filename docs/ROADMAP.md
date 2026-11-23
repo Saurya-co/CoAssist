@@ -97,7 +97,11 @@ Every milestone ends **runnable**. No milestone depends on paid services.
 
 ## M5 — Eval + tuning
 
+- [x] Scheduler tuning from real quota/latency data — `eval/tune_scheduler.py` reads
+      the quota ledger, proposes `latency_window` / `unknown_latency_ms` /
+      `cooldown_429` / `rpm_safety_margin` with a written rationale, and writes a
+      report + JSON proposal. **Proposals are never applied automatically** —
+      `config.yaml` stays untouched until a human edits it.
 - [ ] ~40-task benchmark suite (general + EE), accuracy / tokens / latency per run
-- [ ] Scheduler tuning from real quota/latency data
 - [ ] Regression gate: changes must not degrade accuracy or efficiency numbers
-- [ ] License + first public release polish
+- [x] MIT license added; first public release polish still open

@@ -164,7 +164,7 @@ truncation.
 | EE tool specs | `ee/tools.py` | ✅ M4: `phasor_tool`, `circuit_tool`, `circuit_sim`, `plotter` (22 actions total) |
 | Student profile | `study/profile.py` | ✅ M4: SQLite topics/mastery, SM-2 scheduling, quiz items/attempts, plan storage |
 | Quiz + plan | `study/quiz.py`, `study/planner.py` | ✅ M4: grounded MCQ generation/grading, syllabus parsing, spaced schedule + adaptation |
-| Eval suite | `eval/` | ⬜ M5 (smoke tests: `eval/smoke_m0.py` … `eval/smoke_m4.py` — 7/34/56/60/104 checks) |
+| Eval suite | `eval/` | 🟡 M5 in progress: smoke tests `eval/smoke_m0.py` … `eval/smoke_m5.py` (7/34/56/60/109/20 checks) + `eval/tune_scheduler.py` (ledger-driven scheduler proposals, never auto-applied) |
 
 ## Key interfaces
 

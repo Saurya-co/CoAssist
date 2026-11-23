@@ -97,7 +97,7 @@ agentic_ai/
 ├── study/                 # PDF ingestion, hybrid RAG, citations, tutor/solve/quiz/plan
 ├── ee/                    # phasor, circuit analysis, RK4 simulator, matplotlib plots
 ├── cli/                   # rich terminal interface
-├── eval/                  # smoke tests + benchmark suite (M5)
+├── eval/                  # smoke tests, scheduler tuner + benchmark suite (M5)
 ├── data/                  # local SQLite (memory, quotas, cache) — gitignored
 └── workspace/             # agent sandbox for files + code exec — gitignored
 ```
