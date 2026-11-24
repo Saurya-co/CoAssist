@@ -28,6 +28,9 @@ Copy-Item .env.example .env
 # 3. Chat
 uv run python -m cli.main
 
+# 3b. Desktop app (same features, native window)
+uv run python -m web.main
+
 # 4. Study companion (optional) — ingest your own PDFs, then /mode solve
 uv run python -m study.ingest "C:\books\circuits.pdf"
 ```
@@ -39,6 +42,35 @@ In the CLI: `/ingest <pdf>` (also `/docs`, `/reindex`), `/mode solve|tutor|quiz|
 `/cost` (session efficiency: tokens, latency, cache hit rate, $0),
 `/status` (quota ledger + study state), `/keys`, `/model`, `/tools`, `/help`,
 `/exit`.
+
+## Desktop app
+
+`uv run python -m web.main` opens the same application in a native window
+(NiceGUI + pywebview). Both front ends drive the identical service layer in
+`app/session.py`, so behaviour and state are shared — the window is just another
+view over the same local SQLite files.
+
+| Panel | What it does |
+|---|---|
+| Chat | streaming answers, tool-call chips, inline plots, cache/verification notes |
+| Library | drag-and-drop PDF ingest, document table, re-embed (`/force` is a switch) |
+| Quiz | generate grounded items for a topic, answer them, SM-2 reviews due |
+| Plan | build a schedule from a syllabus (txt/md/pdf), adapt to weak topics |
+| Progress | per-topic mastery bars, weak topics, quiz accuracy |
+| System | quota ledger, session cost report, keys, model switcher, tool list |
+
+Shortcuts: `Ctrl+1…6` switch panel, `Ctrl+K` opens the command palette
+(search panels, study modes and actions), `Enter` sends a chat message
+(`Shift+Enter` for a newline), and the sidebar footer toggles the theme.
+Panels are deep-linkable — `?panel=Quiz` opens the quiz workspace directly.
+The sidebar collapses on desktop and becomes an overlay on narrow windows.
+
+Set `AGENTIC_WEB_BROWSER=1` to open the same UI in a normal browser tab instead of
+a native window (handy for debugging). Either way the server listens on
+`127.0.0.1` only and all data stays local.
+
+Run-from-source is required on this machine: Smart App Control blocks unsigned
+and uv-downloaded binaries, so there is no packaged `.exe` ([DECISIONS #005](docs/DECISIONS.md)).
 
 ## EE toolchain
 
@@ -96,7 +128,9 @@ agentic_ai/
 ├── core/                  # config, providers/, scheduler, agent loop, tools/, memory
 ├── study/                 # PDF ingestion, hybrid RAG, citations, tutor/solve/quiz/plan
 ├── ee/                    # phasor, circuit analysis, RK4 simulator, matplotlib plots
-├── cli/                   # rich terminal interface
+├── app/                   # UI-agnostic service layer (Session) — no printing, no UI imports
+├── cli/                   # rich terminal interface (thin renderer over app/)
+├── web/                   # NiceGUI desktop app (panels/, thread bridge)
 ├── eval/                  # smoke tests, scheduler tuner + benchmark suite (M5)
 ├── data/                  # local SQLite (memory, quotas, cache) — gitignored
 └── workspace/             # agent sandbox for files + code exec — gitignored

@@ -1,4 +1,8 @@
-"""Agentic AI CLI — M4: EE tools, study RAG, tutor/solve/quiz/plan modes.
+"""Agentic AI CLI — thin rich renderer over `app.session.Session`.
+
+All application logic (agent, scheduler, study, quiz, plan, status) lives in
+`app/session.py`. This module only turns returned data into terminal output,
+so the desktop app can share the exact same behaviour.
 
 Commands: /ingest /docs /mode /quiz /plan /profile /cost /tools /keys /model
 /status /clear /help
@@ -9,7 +13,6 @@ from __future__ import annotations
 import json
 import sys
 import time
-from pathlib import Path
 
 from rich.console import Console
 from rich.panel import Panel
@@ -22,27 +25,7 @@ for _stream in (sys.stdout, sys.stderr):
     except (AttributeError, ValueError):
         pass
 
-from core.agent import Agent
-from core.cache import Cache
-from core.config import load_config
-from core.memory import Memory
-from core.providers import (
-    AuthError,
-    Provider,
-    ProviderError,
-    RateLimitError,
-    build_providers,
-)
-from core.quota import QuotaLedger
-from core.scheduler import Scheduler
-from core.tools import build_default_registry
-from ee import CIRCUIT_SPEC, PHASOR_SPEC, PLOTTER_SPEC, SIM_SPEC
-from study import StudyError, StudyService
-from study.citations import verify_citations
-from study.planner import adapt_schedule, build_schedule, parse_syllabus
-from study.prompts import system_prompt_for
-from study.profile import StudentProfile
-from study.quiz import QuizManager, ground_item, parse_quiz_json
+from app.session import Session, SessionError, SessionEvents
 
 console = Console()
 
@@ -69,57 +52,33 @@ HELP = """\
 
 
 class ChatApp:
-    def __init__(self):
-        self.config = load_config()
-        self.providers = build_providers(self.config)
-        self.model_overrides: dict[str, str] = {}
-        self.config.workspace.mkdir(parents=True, exist_ok=True)
+    """Terminal front end. Every behaviour it shows comes from `Session`."""
 
-        state_dir = Path("data")
-        self.ledger = QuotaLedger(state_dir / "ledger.db")
-        self.cache = Cache(state_dir / "cache.db", self.config.cache_cfg)
-        self.scheduler = Scheduler(
-            self.providers,
-            self.config.scheduler_order,
-            self.ledger,
-            self.config.scheduler_cfg,
-            provider_cfgs=self.config.providers,
+    def __init__(self) -> None:
+        self.stream_open = False
+        self.session = Session(
+            events=SessionEvents(
+                text=self._on_text,
+                tool=self._on_tool,
+                tool_done=self._on_tool_done,
+                error=self._on_error,
+                status=self._on_status,
+            )
         )
-        self.memory = Memory(state_dir / "memory.db")
-        self.history = self.memory.recent(self.config.history_window)
-        self.session_start = time.time()
+        self.config = self.session.config
+        self.history = self.session.history
+        self.mode = self.session.mode
 
-        self.mode = "general"
-        self.study = StudyService(self.config.study_cfg, status=self._study_status)
-        self.profile = StudentProfile(self.config.study_cfg.db_path)
-        self.registry = build_default_registry(
-            self.config.workspace,
-            rag_tool=self.study.tool(),
-            extra_tools=[PHASOR_SPEC, CIRCUIT_SPEC, SIM_SPEC, PLOTTER_SPEC],
-        )
-        self._stream_open = False
-        self.agent = Agent(
-            scheduler=self.scheduler,
-            tools=self.registry,
-            memory=self.memory,
-            step_budget=self.config.step_budget,
-            cache=self.cache,
-            on_text=self._on_text,
-            on_tool=self._on_tool,
-            on_tool_done=self._on_tool_done,
-            on_error=self._on_error,
-        )
-
-    # ------------------------------------------------------------------ callbacks
+    # ------------------------------------------------------------ callbacks
 
     def _on_text(self, delta: str) -> None:
-        self._stream_open = True
+        self.stream_open = True
         console.print(delta, end="", markup=False, highlight=False, soft_wrap=True)
 
     def _close_stream(self) -> None:
-        if self._stream_open:
+        if self.stream_open:
             console.print()
-            self._stream_open = False
+            self.stream_open = False
 
     def _on_tool(self, name: str, args: dict) -> None:
         self._close_stream()
@@ -138,28 +97,22 @@ class ChatApp:
         self._close_stream()
         console.print(f"[yellow]{message}[/]")
 
-    def _study_status(self, message: str) -> None:
+    def _on_status(self, message: str) -> None:
         console.print(f"[dim]· {message}[/]")
 
-    # ------------------------------------------------------------------ helpers
+    # -------------------------------------------------------------- helpers
 
-    def active(self) -> Provider | None:
-        return self.scheduler.pick()
-
-    def model_for(self, provider: Provider) -> str:
-        return self.model_overrides.get(
-            provider.name, provider.cfg.default_model  # type: ignore[attr-defined]
-        )
+    def _fail(self, message: str) -> None:
+        console.print(f"[red]{message}[/]")
 
     def banner(self) -> None:
-        active = self.scheduler.pick({"tools"})
-        study = self.study.stats()
-        mode = f"mode: [bold]{self.mode}[/] · study library: {study['documents']} docs / {study['chunks']} chunks"
-        if active:
+        snap = self.session.banner_snapshot()
+        if snap["provider"]:
             subtitle = (
-                f"[green]active:[/] {active.name} · {self.model_for(active)}   "
-                f"[dim]$0 guard: {'OFF (paid allowed)' if self.config.allow_paid else 'ON'}[/]\n"
-                f"[dim]{mode}[/]"
+                f"[green]active:[/] {snap['provider']} · {snap['model']}   "
+                f"[dim]$0 guard: {'OFF (paid allowed)' if snap['allow_paid'] else 'ON'}[/]\n"
+                f"[dim]mode: [bold]{snap['mode']}[/] · study library: "
+                f"{snap['documents']} docs / {snap['chunks']} chunks[/]"
             )
         else:
             subtitle = "[yellow]no API keys configured — run /keys for onboarding[/]"
@@ -169,39 +122,33 @@ class ChatApp:
                 border_style="cyan",
             )
         )
-        if not active:
+        if not snap["provider"]:
             self.show_keys()
-
-    # ----------------------------------------------------------------- commands
 
     def show_tools(self) -> None:
         table = Table(title="Registered tools", border_style="cyan")
         table.add_column("Tool")
         table.add_column("Description")
-        for spec in [
-            self.registry._tools[n] for n in self.registry.names()  # noqa: SLF001
-        ]:
-            table.add_row(spec.name, spec.description.split(".")[0] + ".")
+        for tool in self.session.tools_snapshot():
+            table.add_row(tool["name"], tool["description"].split(".")[0] + ".")
         console.print(table)
         console.print(f"[dim]workspace: {self.config.workspace}[/]")
 
-    # ------------------------------------------------------------------ study
+    # ---------------------------------------------------------------- study
 
     def set_mode(self, arg: str | None) -> None:
         if not arg:
             console.print(
-                f"mode: [bold]{self.mode}[/]   "
+                f"mode: [bold]{self.session.mode}[/]   "
                 "[dim](general | solve | tutor | quiz | plan)[/]"
             )
             return
-        mode = arg.lower().strip()
-        if mode in ("general", "chat", "off"):
-            mode = "general"
-        if mode not in ("general", "solve", "tutor", "quiz", "plan"):
+        try:
+            mode = self.session.set_mode(arg)
+        except SessionError:
             console.print("[yellow]usage: /mode general|solve|tutor|quiz|plan[/]")
             return
-        self.mode = mode
-        if mode != "general" and self.study.stats()["documents"] == 0:
+        if mode != "general" and self.session.study_stats()["documents"] == 0:
             console.print(
                 "[yellow]No documents ingested yet — use /ingest <path-to-pdf> "
                 "for grounded, cited answers.[/]"
@@ -209,7 +156,7 @@ class ChatApp:
         console.print(f"[green]mode → {mode}[/]")
 
     def show_docs(self) -> None:
-        docs = self.study.docs()
+        docs = self.session.docs()
         if not docs:
             console.print(
                 "[yellow]No documents yet.[/] Add one with /ingest <path-to-pdf>."
@@ -230,7 +177,7 @@ class ChatApp:
                 doc["path"],
             )
         console.print(table)
-        stats = self.study.stats()
+        stats = self.session.study_stats()
         model = stats["embedding_model"] or self.config.study_cfg.embedding_model
         console.print(
             f"[dim]embedding: {model} ({stats['embedding_dim'] or '?'}-dim) · "
@@ -245,21 +192,15 @@ class ChatApp:
             return
         force = "--force" in arg
         path_text = arg.replace("--force", "").strip().strip('"').strip("'")
-        path = Path(path_text).expanduser()
-        if not path.is_absolute():
-            path = Path.cwd() / path
-        if not path.exists():
-            console.print(f"[red]not found: {path}[/]")
-            return
         try:
-            with console.status(f"Ingesting {path.name}...") as status:
+            with console.status(f"Ingesting...") as status:
 
                 def progress(done: int, total: int) -> None:
                     status.update(f"Embedding {done}/{total} chunks…")
 
-                summary = self.study.ingest(path, force=force, progress=progress)
-        except StudyError as exc:
-            console.print(f"[red]{exc}[/]")
+                summary = self.session.ingest(path_text, force=force, progress=progress)
+        except SessionError as exc:
+            self._fail(str(exc))
             return
         if summary["skipped"]:
             console.print(
@@ -271,13 +212,13 @@ class ChatApp:
                 f"[green]Added[/] '{summary['title']}': {summary['pages']} pages, "
                 f"{summary['chunks']} chunks."
             )
-            if self.mode == "general":
+            if self.session.mode == "general":
                 console.print(
                     "[dim]Tip: /mode solve or /mode tutor for cited study answers.[/]"
                 )
 
     def reindex(self) -> None:
-        total = self.study.stats()["chunks"]
+        total = self.session.study_stats()["chunks"]
         if total == 0:
             console.print("[yellow]Nothing to reindex — no documents ingested.[/]")
             return
@@ -287,17 +228,17 @@ class ChatApp:
                 def progress(done: int, posted: int) -> None:
                     status.update(f"Re-embedding {done}/{posted} chunks…")
 
-                count = self.study.reindex(progress=progress)
-        except StudyError as exc:
-            console.print(f"[red]{exc}[/]")
+                count = self.session.reindex(progress=progress)
+        except SessionError as exc:
+            self._fail(str(exc))
             return
         console.print(f"[green]Reindexed {count} chunks.[/]")
 
     # ------------------------------------------------------------- quiz/plan
 
     def show_profile(self) -> None:
-        topics = self.profile.topics()
-        stats = self.profile.quiz_stats()
+        topics = self.session.profile_topics()
+        stats = self.session.quiz_stats()
         table = Table(title="Student profile", border_style="cyan")
         table.add_column("Topic")
         table.add_column("Mastery")
@@ -311,13 +252,17 @@ class ChatApp:
         for topic in topics:
             bar_len = int(round(topic["mastery"] * 20))
             bar = "[green]" + "█" * bar_len + "[/]" + "[dim]" + "░" * (20 - bar_len) + "[/]"
-            last = time.strftime("%Y-%m-%d", time.localtime(topic["last_seen"])) if topic["last_seen"] else "—"
+            last = (
+                time.strftime("%Y-%m-%d", time.localtime(topic["last_seen"]))
+                if topic["last_seen"]
+                else "—"
+            )
             table.add_row(
                 topic["topic"], bar, str(topic["attempts"]), str(topic["correct"]), last
             )
         if topics:
             console.print(table)
-        weak = self.profile.weak_topics(limit=5)
+        weak = self.session.weak_topics(limit=5)
         console.print(
             "weak topics: "
             + (", ".join(f"{w['topic']} ({w['mastery']:.0%})" for w in weak) if weak else "none yet")
@@ -328,48 +273,10 @@ class ChatApp:
             f"{stats['due_now']} due now"
         )
 
-    def generate_quiz_items(self, topic: str, count: int = 5) -> list:
-        manager = QuizManager(self.profile, self.study)
-        self.study.reset_retrieval()
-        prompt = manager.build_prompt(topic, count)
-        try:
-            result = self.agent.run(
-                self.history,
-                prompt,
-                model_by_provider=self.model_overrides,
-                system_prompt=system_prompt_for("quiz"),
-                use_cache=False,
-            )
-        except ProviderError as exc:
-            console.print(f"[red]{exc}[/]")
-            return []
-        raw = parse_quiz_json(result.text)
-        if not raw:
-            console.print(
-                "[red]The model did not return usable quiz JSON — try a different topic.[/]"
-            )
-            return []
-        passages = [getattr(p, "text", str(p)) for p in self.study.last_passages()]
-        grounded, rejected = [], 0
-        for item in raw:
-            ok, _why = ground_item(item, passages)
-            if ok:
-                grounded.append(item)
-            else:
-                rejected += 1
-        if rejected:
-            console.print(
-                f"[dim]{rejected} item(s) dropped — answer not grounded in the retrieved passages.[/]"
-            )
-        if not grounded:
-            return []
-        ids = manager.store_items(grounded, topic, source="generated")
-        return [self.profile.get_item(i) for i in ids if i]
-
     def run_quiz(self, arg: str) -> None:
         arg = arg.strip()
         if arg.lower() == "stats":
-            stats = self.profile.quiz_stats()
+            stats = self.session.quiz_stats()
             console.print(
                 f"quiz: {stats['items']} items · {stats['attempts']} attempts · "
                 f"correct {stats['correct']} · accuracy "
@@ -379,9 +286,8 @@ class ChatApp:
             self.show_profile()
             return
 
-        manager = QuizManager(self.profile, self.study)
         topic = "" if arg.lower() == "due" else arg
-        items = self.profile.due_items(limit=5, topic=topic or None)
+        items = self.session.quiz_pending(topic=topic, limit=5)
         if not items:
             if not topic:
                 console.print(
@@ -390,10 +296,15 @@ class ChatApp:
                 )
                 return
             console.print(f"[dim]Generating a quiz on '{topic}' from your material...[/]")
-            items = self.generate_quiz_items(topic, count=5)
-            if not items:
-                console.print("[red]Could not build grounded quiz items for that topic.[/]")
+            try:
+                items = self.session.quiz_generate(topic, count=5)
+            except SessionError as exc:
+                self._fail(str(exc))
                 return
+            if not items:
+                self._fail("could not build grounded quiz items for that topic")
+                return
+
         correct_count = 0
         for item in items:
             console.print(f"\n[bold cyan]Q:[/] {item.question}")
@@ -403,17 +314,17 @@ class ChatApp:
                 response = console.input("[bold]answer[/] ").strip()
             except (KeyboardInterrupt, EOFError):
                 break
-            correct, reason, updated = manager.record(item, response)
-            correct_count += int(correct)
-            mark = "[green]correct[/]" if correct else "[red]incorrect[/]"
-            console.print(f"{mark} ({reason})")
-            if item.explanation:
-                console.print(f"[dim]why: {item.explanation}[/]")
-            if item.citation:
-                console.print(f"[dim]{item.citation}[/]")
+            outcome = self.session.quiz_answer(item, response)
+            correct_count += int(outcome.correct)
+            mark = "[green]correct[/]" if outcome.correct else "[red]incorrect[/]"
+            console.print(f"{mark} ({outcome.reason})")
+            if outcome.explanation:
+                console.print(f"[dim]why: {outcome.explanation}[/]")
+            if outcome.citation:
+                console.print(f"[dim]{outcome.citation}[/]")
             console.print(
-                f"[dim]next review in {updated.interval_days:g} day(s) · "
-                f"topic mastery {self.profile.mastery(item.topic):.0%}[/]"
+                f"[dim]next review in {outcome.interval_days:g} day(s) · "
+                f"topic mastery {outcome.mastery:.0%}[/]"
             )
         console.print(f"\n[bold]score:[/] {correct_count}/{len(items)}")
 
@@ -437,7 +348,7 @@ class ChatApp:
     def run_plan(self, arg: str) -> None:
         arg = arg.strip()
         if not arg or arg.lower() == "show":
-            entries = self.profile.load_plan()
+            entries = self.session.plan_entries()
             if not entries:
                 console.print(
                     "[yellow]No plan yet — use /plan <syllabus-file> (txt, md or pdf).[/]"
@@ -446,50 +357,32 @@ class ChatApp:
             self.show_plan(entries)
             return
         if arg.lower() == "adapt":
-            entries = self.profile.load_plan()
-            if not entries:
-                console.print("[yellow]No plan yet — use /plan <syllabus-file> first.[/]")
+            try:
+                entries = self.session.plan_adapt()
+            except SessionError as exc:
+                console.print(f"[yellow]{exc}[/]")
                 return
-            weak = [t["topic"] for t in self.profile.weak_topics(limit=5)]
-            adapted = adapt_schedule(entries, weak)
-            self.profile.save_plan([e.as_dict() for e in adapted])
+            weak = [t["topic"] for t in self.session.weak_topics(limit=5)]
             console.print(
                 f"[green]Plan re-adapted[/] for {len(weak)} weak topic(s): "
                 + (", ".join(weak) if weak else "none")
             )
-            self.show_plan(self.profile.load_plan())
+            self.show_plan(entries)
             return
 
-        path = Path(arg).expanduser()
-        if not path.exists():
-            console.print(f"[red]file not found: {path}[/]")
-            return
         try:
-            if path.suffix.lower() == ".pdf":
-                from study.ingest import extract_pdf
-
-                pages, _title, _count = extract_pdf(path, 20)
-                text = "\n".join(pages)
-            else:
-                text = path.read_text(encoding="utf-8", errors="replace")
-        except StudyError as exc:
-            console.print(f"[red]{exc}[/]")
+            entries = self.session.plan_build(arg)
+        except SessionError as exc:
+            self._fail(str(exc))
             return
-        except OSError as exc:
-            console.print(f"[red]cannot read syllabus: {exc}[/]")
-            return
-        topics = parse_syllabus(text)
-        if not topics:
-            console.print("[red]Could not find any topics in that syllabus.[/]")
-            return
-        weak = [t["topic"] for t in self.profile.weak_topics(limit=5)]
-        schedule = build_schedule(topics, weak_topics=weak)
-        self.profile.save_plan([e.as_dict() for e in schedule])
+        weak = [t["topic"] for t in self.session.weak_topics(limit=5)]
         console.print(
-            f"[green]Plan built[/] from {len(topics)} topic(s), {len(schedule)} session(s)."
+            f"[green]Plan built[/] — {len(entries)} scheduled session(s)."
             + (f" Weak topics boosted: {', '.join(weak)}." if weak else "")
         )
-        self.show_plan(self.profile.load_plan())
+        self.show_plan(entries)
+
+    # ------------------------------------------------------------------ ops
 
     def show_keys(self) -> None:
         table = Table(title="Provider keys", border_style="cyan")
@@ -497,14 +390,12 @@ class ChatApp:
         table.add_column("Env variable")
         table.add_column("Status")
         table.add_column("Free signup")
-        for name, cfg in self.config.providers.items():
-            provider = self.providers.get(name)
-            ok = provider is not None and provider.configured()
+        for row in self.session.keys_snapshot():
             table.add_row(
-                name,
-                cfg.env_key,
-                "[green]configured ✓[/]" if ok else "[yellow]missing[/]",
-                cfg.signup_url,
+                row["provider"],
+                row["env_key"],
+                "[green]configured ✓[/]" if row["configured"] else "[yellow]missing[/]",
+                row["signup_url"],
             )
         console.print(table)
         console.print(
@@ -514,7 +405,7 @@ class ChatApp:
         )
 
     def show_status(self) -> None:
-        rows = self.scheduler.status_rows()
+        snap = self.session.status_snapshot()
         table = Table(title="Quota ledger", border_style="cyan")
         table.add_column("Provider")
         table.add_column("Key")
@@ -524,7 +415,7 @@ class ChatApp:
         table.add_column("Health")
         table.add_column("Avg TTFT")
         table.add_column("Cooldown")
-        for row in rows:
+        for row in snap["rows"]:
             rpm = (
                 f"{row['rpm_now']}/{row['rpm_limit']}"
                 if row["rpm_limit"]
@@ -550,30 +441,31 @@ class ChatApp:
                 cooldown,
             )
         console.print(table)
-        stats = self.cache.stats()
         guard = (
             "[red]OFF — paid models allowed[/]"
-            if self.config.allow_paid
+            if snap["allow_paid"]
             else "[green]ON — paid models blocked[/]"
         )
         console.print(
-            f"$0 guard: {guard}   step budget: {self.config.step_budget}   "
-            f"history: {len(self.history)} msgs   tools: {len(self.registry.names())}"
+            f"$0 guard: {guard}   step budget: {snap['step_budget']}   "
+            f"history: {snap['history_len']} msgs   tools: {snap['tools_count']}"
         )
         console.print(
-            f"cache: {stats['exact_entries']} exact · {stats['semantic_entries']} semantic "
-            f"· this session: {stats['session_hits']} hits / "
-            f"{stats['session_hits'] + stats['session_misses']} lookups"
+            f"cache: {snap['cache']['exact_entries']} exact · "
+            f"{snap['cache']['semantic_entries']} semantic "
+            f"· this session: {snap['cache']['session_hits']} hits / "
+            f"{snap['session_lookups']} lookups"
         )
-        study = self.study.stats()
+        study = snap["study"]
         console.print(
-            f"study: mode [bold]{self.mode}[/] · {study['documents']} docs / "
-            f"{study['chunks']} chunks · vectors: {'sqlite-vec' if study['vec'] else 'brute force'}"
+            f"study: mode [bold]{snap['mode']}[/] · {study['documents']} docs / "
+            f"{study['chunks']} chunks · vectors: "
+            f"{'sqlite-vec' if study['vec'] else 'brute force'}"
             f" · lexical: {'FTS5' if study['fts'] else 'off'}"
         )
 
     def show_cost(self) -> None:
-        stats = self.scheduler.ledger.session_stats(self.session_start)
+        snap = self.session.cost_snapshot()
         table = Table(title="Session efficiency report ($0 by design)", border_style="cyan")
         table.add_column("Provider")
         table.add_column("OK")
@@ -581,7 +473,7 @@ class ChatApp:
         table.add_column("Tokens in")
         table.add_column("Tokens out")
         table.add_column("Avg TTFT")
-        for provider, d in sorted(stats.items()):
+        for provider, d in sorted(snap["providers"].items()):
             avg = f"{d['ttft_sum'] / d['ttft_n']:.0f} ms" if d["ttft_n"] else "—"
             table.add_row(
                 provider,
@@ -592,91 +484,75 @@ class ChatApp:
                 avg,
             )
         console.print(table)
-        cache_stats = self.cache.stats()
-        total = cache_stats["session_hits"] + cache_stats["session_misses"]
-        rate = f"{cache_stats['session_hits'] / total * 100:.0f}%" if total else "—"
+        rate = (
+            f"{snap['cache_hit_rate']:.0f}%" if snap["cache_hit_rate"] is not None else "—"
+        )
         console.print(
-            f"cache: {cache_stats['session_hits']} hits / {total} lookups ({rate} hit rate) "
-            f"· API calls avoided: {cache_stats['session_hits']}"
+            f"cache: {snap['cache']['session_hits']} hits / {snap['cache_lookups']} "
+            f"lookups ({rate} hit rate) "
+            f"· API calls avoided: {snap['api_calls_avoided']}"
         )
         console.print(
             "[green]cost: $0.00[/] — free-tier models only "
-            f"(paid models {'ALLOWED' if self.config.allow_paid else 'blocked'})"
+            f"(paid models {'ALLOWED' if snap['allow_paid'] else 'blocked'})"
         )
 
     def show_models(self, arg: str | None) -> None:
-        active = self.active()
+        active = self.session.active()
         if active is None:
             console.print("[yellow]No configured provider — run /keys.[/]")
             return
         if arg:
             try:
-                active._check_model(arg)  # type: ignore[attr-defined]
-            except AttributeError:
-                pass
-            except ProviderError as exc:
-                console.print(f"[red]{exc}[/]")
+                self.session.set_model(active.name, arg)
+            except SessionError as exc:
+                self._fail(str(exc))
                 return
-            self.model_overrides[active.name] = arg
             console.print(f"[green]Switched {active.name} → {arg}[/]")
             return
         with console.status(f"Fetching models from {active.name}..."):
             try:
-                models = active.list_models()
-            except ProviderError as exc:
-                console.print(f"[red]{exc}[/]")
+                models = self.session.models_for(active.name)
+            except SessionError as exc:
+                self._fail(str(exc))
                 return
-        current = self.model_for(active)
+        current = self.session.model_for(active)
         console.print(f"[bold]Free models — {active.name}[/] (current: {current})")
         for m in models:
             marker = "[green]●[/]" if m == current else " "
             console.print(f" {marker} {m}")
         console.print("[dim]Switch with /model <id>[/]")
 
-    # --------------------------------------------------------------------- chat
+    # ------------------------------------------------------------------ chat
 
     def chat(self, text: str) -> None:
-        if not self.scheduler.candidates({"tools"}):
-            console.print(
-                "[yellow]No provider available (no keys, cooling down, or quota exhausted).[/]"
-            )
-            return
-        active = self.scheduler.pick({"tools"})
-        if active:
-            prefix = "" if self.mode == "general" else f"{self.mode} · "
-            console.print(f"[dim]{prefix}{active.name} · {self.model_for(active)}[/]")
-        self.study.reset_retrieval()
-        verifier = None
-        if self.mode in ("solve", "tutor"):
-            verifier = lambda answer: verify_citations(  # noqa: E731
-                answer, self.study.retrieved_pairs()
-            )
+        active = self.session.active()
+        if active is not None:
+            prefix = "" if self.session.mode == "general" else f"{self.session.mode} · "
+            console.print(f"[dim]{prefix}{active.name} · {self.session.model_for(active)}[/]")
         try:
-            result = self.agent.run(
-                self.history,
-                text,
-                model_by_provider=self.model_overrides,
-                verify=verifier,
-                system_prompt=system_prompt_for(self.mode),
-            )
-            if result.cached:
-                console.print("[dim](cached — 0 API calls)[/]")
-                console.print(result.text, markup=False, highlight=False)
-            elif result.budget_exhausted:
-                console.print("[yellow](step budget exhausted)[/]")
-            if result.verified is False:
-                console.print(
-                    f"[yellow](citation check failed after one escalation: "
-                    f"{result.verify_reason})[/]"
-                )
+            result = self.session.chat(text)
+        except SessionError as exc:
+            console.print(f"\n[red]{exc}[/]")
+            return
         except KeyboardInterrupt:
             console.print("\n[yellow]interrupted[/]")
-        except ProviderError as exc:
-            console.print(f"\n[red]{exc}[/]")
+            return
         finally:
             self._close_stream()
 
-    # --------------------------------------------------------------------- loop
+        if result.cached:
+            console.print("[dim](cached — 0 API calls)[/]")
+            console.print(result.text, markup=False, highlight=False)
+        elif result.budget_exhausted:
+            console.print("[yellow](step budget exhausted)[/]")
+        if result.verified is False:
+            console.print(
+                f"[yellow](citation check failed after one escalation: "
+                f"{result.verify_reason})[/]"
+            )
+
+    # ------------------------------------------------------------------ loop
 
     def run(self) -> None:
         self.banner()
@@ -720,20 +596,13 @@ class ChatApp:
                 elif command == "model":
                     self.show_models(arg or None)
                 elif command == "clear":
-                    self.memory.clear()
-                    self.history.clear()
+                    self.session.clear_history()
                     console.print("[green]History cleared.[/]")
                 else:
                     console.print(f"[yellow]Unknown command /{command} — try /help[/]")
                 continue
             self.chat(text)
-        self.memory.close()
-        self.ledger.close()
-        self.cache.close()
-        self.study.close()
-        self.profile.close()
-        for p in self.providers.values():
-            p.close()
+        self.session.close()
         console.print("[dim]bye[/]")
 
 

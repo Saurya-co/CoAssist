@@ -102,6 +102,6 @@ Every milestone ends **runnable**. No milestone depends on paid services.
       `cooldown_429` / `rpm_safety_margin` with a written rationale, and writes a
       report + JSON proposal. **Proposals are never applied automatically** —
       `config.yaml` stays untouched until a human edits it.
-- [ ] ~40-task benchmark suite (general + EE), accuracy / tokens / latency per run
-- [ ] Regression gate: changes must not degrade accuracy or efficiency numbers
+- [x] ~40-task benchmark suite (general + EE) — `eval/bench_m5.py` (90 tasks), accuracy / tokens / latency per run; report at `eval/bench_m5_report.md`
+- [x] Regression gate — `eval/regression_gate.py` compares a benchmark run to a stored baseline (`eval/bench_baseline.json`); fails on accuracy loss or >= 2x latency regression; `--accept` resets the baseline
 - [x] MIT license added; first public release polish still open

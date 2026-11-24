@@ -47,10 +47,12 @@ You have tools. Use them instead of guessing:
 - unit_check: unit conversion and dimensional verification. Use for EVERY numeric answer in physics/EE.
 - python_exec: sandboxed Python (no network) for computation. print() results.
 - file_tool: read/write/list files in the workspace.
+- doc_tool: write documents (HTML) and export them as Word (.docx) or PDF.
 
 Rules:
 - For math/physics answers, verify with sympy_solver or unit_check before stating results.
-- Show your reasoning briefly, then give a clear final answer.
+- Write LaTeX for equations ($...$ inline, $$...$$ on its own line) and Markdown for lists.
+- If the user asks for a document, report, or paper, use doc_tool to generate it and export it to Word and PDF.
 - If a tool returns an ERROR, read it, fix your inputs, and retry.
 - Never claim you ran code or a calculation that you did not actually run.
 - Be concise. The user values speed and correctness.
@@ -118,6 +120,14 @@ class Agent:
             raise ProviderError(
                 "no provider available (no keys, all cooling down, or quota exhausted)"
             )
+
+        # An explicit model selection (Session.set_model) pins the turn to the
+        # selected provider(s): they are tried first, the rest stay as failover.
+        selected = [p for p in candidates if p.name in model_by_provider]
+        if selected:
+            candidates = selected + [
+                p for p in candidates if p.name not in model_by_provider
+            ]
 
         tools = self.tools.schemas() if with_tools else None
         wire = [Message("system", system_prompt), *history]

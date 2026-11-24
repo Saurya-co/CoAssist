@@ -32,6 +32,42 @@ from .base import (
 )
 
 
+# Gemini's Schema.type is a single enum value; union types such as
+# ["string", "number"] from our OpenAI-shaped tool schemas are rejected
+# with a 400, so we collapse them to one type per property.
+_GEMINI_TYPES = frozenset({"string", "number", "integer", "boolean", "array", "object"})
+
+
+def _gemini_type(types: list) -> str | None:
+    for t in types:
+        if isinstance(t, str) and t != "null" and t in _GEMINI_TYPES:
+            return t
+    return None
+
+
+def _gemini_schema(schema):
+    """Normalize an OpenAI-shaped JSON Schema into Gemini's Schema shape."""
+    if isinstance(schema, list):
+        return [_gemini_schema(item) for item in schema]
+    if not isinstance(schema, dict):
+        return schema
+    out = {k: _gemini_schema(v) for k, v in schema.items() if k != "type"}
+    types = schema.get("type")
+    if isinstance(types, list):
+        primary = _gemini_type(types) or next(
+            (t for t in types if isinstance(t, str) and t != "null"), "string"
+        )
+        out["type"] = primary
+        others = [str(t) for t in types if t != primary and t != "null"]
+        if others:
+            note = f"Accepts: {', '.join(others)}."
+            desc = out.get("description")
+            out["description"] = f"{desc} {note}".strip() if desc else note
+    elif types is not None:
+        out["type"] = types
+    return out
+
+
 def to_gemini_payload(messages: list[Message], tools: list[dict] | None) -> dict:
     system_texts = [m.content for m in messages if m.role == "system"]
     contents: list[dict] = []
@@ -58,9 +94,13 @@ def to_gemini_payload(messages: list[Message], tools: list[dict] | None) -> dict
             parts.append({"text": m.content})
         if m.role == "assistant" and m.tool_calls:
             for tc in m.tool_calls:
-                parts.append(
-                    {"functionCall": {"name": tc.name, "arguments": tc.arguments}}
-                )
+                # Gemini's FunctionCall field is `args`, not `arguments`.
+                call_part = {"functionCall": {"name": tc.name, "args": tc.arguments}}
+                if tc.thought_signature:
+                    # Gemini 3.x rejects functionCall parts without the
+                    # thoughtSignature that the model emitted.
+                    call_part["thoughtSignature"] = tc.thought_signature
+                parts.append(call_part)
         if parts:
             contents.append(
                 {"role": "model" if m.role == "assistant" else "user", "parts": parts}
@@ -76,7 +116,9 @@ def to_gemini_payload(messages: list[Message], tools: list[dict] | None) -> dict
         decls = [
             t["function"] if t.get("type") == "function" else t for t in tools
         ]
-        payload["tools"] = [{"functionDeclarations": decls}]
+        payload["tools"] = [
+            {"functionDeclarations": [_gemini_schema(d) for d in decls]}
+        ]
     return payload
 
 
@@ -164,7 +206,7 @@ class GeminiProvider(Provider):
                             if fc:
                                 if self.last_ttft_ms is None:
                                     self.last_ttft_ms = (time.monotonic() - t0) * 1000
-                                args = fc.get("arguments") or {}
+                                args = fc.get("args") or fc.get("arguments") or {}
                                 if not isinstance(args, dict):
                                     try:
                                         args = json.loads(args)
@@ -175,6 +217,8 @@ class GeminiProvider(Provider):
                                         id=f"call_{len(calls)}_{fc.get('name', 'tool')}",
                                         name=fc.get("name", "tool"),
                                         arguments=args,
+                                        thought_signature=part.get("thoughtSignature")
+                                        or fc.get("thoughtSignature"),
                                     )
                                 )
         except httpx.HTTPError as exc:

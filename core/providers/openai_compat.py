@@ -83,6 +83,10 @@ class OpenAICompatProvider(Provider):
     def _extra_headers(self) -> dict[str, str]:
         return {}
 
+    def _builtin_tools(self, model: str) -> list[dict]:
+        """Provider-specific built-in tools to add to every request."""
+        return []
+
     def _raise_for_status(self, status: int, body: str, headers) -> None:
         if status == 429:
             retry = parse_rate_headers(headers).retry_after
@@ -114,8 +118,9 @@ class OpenAICompatProvider(Provider):
             "stream": True,
             "stream_options": {"include_usage": True},
         }
-        if tools:
-            payload["tools"] = tools
+        payload_tools = list(tools or []) + self._builtin_tools(model)
+        if payload_tools:
+            payload["tools"] = payload_tools
             payload["tool_choice"] = "auto"
         headers = {"Authorization": f"Bearer {key}", **self._extra_headers()}
 

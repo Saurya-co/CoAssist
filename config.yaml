@@ -67,14 +67,14 @@ providers:
     base_url: https://api.groq.com/openai/v1
     env_key: GROQ_API_KEY
     signup_url: https://console.groq.com/keys
-    default_model: llama-3.3-70b-versatile
-    escalation_model: llama-3.3-70b-versatile
+    default_model: qwen/qwen3.8-27b
+    escalation_model: openai/gpt-oss-120b
     tier: 1
     capabilities: [tools]
     models:
-      - llama-3.3-70b-versatile
-      - qwen/qwen3-32b
-      - meta-llama/llama-4-scout-17b-16e-instruct
+      - qwen/qwen3.8-27b
+      - openai/gpt-oss-120b
+      - openai/gpt-oss-20b
     quota:
       requests_per_minute: 30
       requests_per_day: 1000
@@ -84,13 +84,15 @@ providers:
     base_url: https://generativelanguage.googleapis.com/v1beta
     env_key: GEMINI_API_KEY
     signup_url: https://aistudio.google.com/apikey
-    default_model: gemini-2.5-flash
-    escalation_model: gemini-2.5-flash
+    default_model: gemini-3.5-flash
+    escalation_model: gemini-3.8-flash
     tier: 2
     capabilities: [tools, long_context]
     models:
-      - gemini-2.5-flash
-      - gemini-2.5-flash-lite
+      - gemini-3.5-flash
+      - gemini-3.8-flash
+      - gemini-3.7-flash
+      - gemini-flash-lite-latest
     quota:
       requests_per_minute: 10
       requests_per_day: 250

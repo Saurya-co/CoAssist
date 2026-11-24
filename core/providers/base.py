@@ -23,6 +23,7 @@ class ToolCall:
     id: str
     name: str
     arguments: dict
+    thought_signature: str | None = None  # Gemini 3.x: signature to echo back
 
 
 @dataclass

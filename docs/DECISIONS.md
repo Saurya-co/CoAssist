@@ -161,3 +161,36 @@ format lock-in).
 - The profile is portable and inspectable with any SQLite client.
 - FSRS remains a possible future upgrade behind the same `StudentProfile` API.
 **Status:** accepted.
+
+## 013 - Desktop UI: NiceGUI native window on a shared service layer (2026-11-24)
+
+**Context:** the CLI is the only front end. A desktop app was requested with full
+feature parity, responsive layout, streaming chat, and no packaging risk. Options
+weighed: pywebview + own FastAPI/React (two languages, more surface), Tauri
+(Rust toolchain), Electron (large, Node), Flet (Flutter runtime, weaker Markdown
+and table widgets), Textual (terminal only, not a window), NiceGUI (Python-only,
+Quasar/Tailwind widgets, same code runs as native window or browser tab).
+
+**Decision:**
+- **NiceGUI 4** inside a **pywebview** window: one Python codebase, ui.run(native=True),
+  and AGENTIC_WEB_BROWSER=1 to fall back to a browser tab.
+- All application logic moves to a new UI-agnostic package **pp/** (pp/session.py).
+  Rules: no printing, no UI imports. cli/main.py is now a thin
+ich renderer and
+  web/ is the second renderer over the same Session.
+- Threading: Session is single-threaded (SQLite connections plus the blocking agent
+  loop). web/bridge.py owns **one** worker thread, creates the session there, and
+  serializes every backend call onto it; streaming callbacks hop back to asyncio via
+  loop.call_soon_threadsafe. The UI thread never blocks and turns cannot interleave.
+
+**Consequences:**
+- Feature parity is structural, not maintained by hand: both front ends call the same
+  methods, so a change lands in both.
+- The GUI is run from source (uv run python -m web.main). Smart App Control blocks
+  unsigned/uv-downloaded binaries, so there is **no packaged .exe**; that is accepted,
+  not a regression.
+- Local-only invariant preserved: the server binds 127.0.0.1, no remote access, no
+  auth surface, all state in data/.
+- Charts are served from workspace/plots/ through pp.add_media_files; nothing is
+  copied into the package.
+**Status:** accepted.
