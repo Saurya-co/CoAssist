@@ -14,6 +14,7 @@ from web.components import (
     empty_state,
     section_heading,
 )
+from web.formatting import render_inline, render_reply
 
 
 class ProfilePanel:
@@ -68,9 +69,9 @@ class ProfilePanel:
                         copy="Complete a quiz or review session. Mastery, attempts "
                         "and review dates will appear here automatically.",
                     )
-                self.summary = ui.label("").classes("helper-text").style(
-                    "margin-top:12px"
-                )
+                self.summary = ui.html("", sanitize=True).classes(
+                    "helper-text panel-markdown"
+                ).style("margin-top:12px")
 
             with ui.element("div").classes("stack"):
                 with ui.element("section").classes(
@@ -123,13 +124,18 @@ class ProfilePanel:
 
     # ------------------------------------------------------------------ data
 
+    @staticmethod
+    def _set_markdown(element: ui.html, text: str) -> None:
+        """Update a dynamic progress label through the shared reply renderer."""
+        element.set_content(render_reply(str(text)))
+
     async def refresh(self) -> None:
         try:
             topics = await self.host.call("profile_topics")
             stats = await self.host.call("quiz_stats")
             weak = await self.host.call("weak_topics", 5)
         except Exception as exc:  # noqa: BLE001
-            self.summary.set_text(f"Profile unavailable: {exc}")
+            self._set_markdown(self.summary, f"Profile unavailable: {exc}")
             return
 
         pct = f"{stats['accuracy']:.0%}" if stats["accuracy"] is not None else "—"
@@ -153,9 +159,10 @@ class ProfilePanel:
             f"{stats['due_now']:,}",
             "Ready for review" if stats["due_now"] else "Nothing scheduled",
         )
-        self.summary.set_text(
+        self._set_markdown(
+            self.summary,
             f"{stats['items']} items · {stats['attempts']} attempts · "
-            f"{stats['correct']} correct · {stats['due_now']} due now"
+            f"{stats['correct']} correct · {stats['due_now']} due now",
         )
 
         self.weak.clear()
@@ -165,7 +172,10 @@ class ProfilePanel:
                     item = ui.element("span").classes("chip chip--amber")
                     with item:
                         ui.icon("priority_high")
-                        ui.label(f"{topic['topic']} · {topic['mastery']:.0%}")
+                        ui.html(
+                            render_inline(f"{topic['topic']} · {topic['mastery']:.0%}"),
+                            sanitize=True,
+                        ).classes("panel-markdown")
             else:
                 ui.label(
                     "No weak topics yet — your strongest signal will appear here."
@@ -182,7 +192,9 @@ class ProfilePanel:
                 )
                 with ui.element("article").classes("mastery-card"):
                     with ui.element("div").classes("mastery-head"):
-                        ui.label(topic["topic"]).classes("mastery-topic")
+                        ui.html(
+                            render_inline(str(topic["topic"])), sanitize=True
+                        ).classes("mastery-topic panel-markdown")
                         ui.label(f"{mastery:.0%}").classes("mastery-pct")
                     ui.linear_progress(
                         value=mastery,

@@ -16,6 +16,7 @@ from web.components import (
     empty_state,
     section_heading,
 )
+from web.formatting import render_inline, render_reply
 
 
 class PlanPanel:
@@ -93,9 +94,9 @@ class PlanPanel:
                         on_click=self.adapt,
                         variant="secondary",
                     )
-                self.note = ui.label("").classes("helper-text").style(
-                    "margin-top:10px;min-height:17px"
-                )
+                self.note = ui.html("", sanitize=True).classes(
+                    "helper-text panel-markdown"
+                ).style("margin-top:10px;min-height:17px")
                 with ui.element("div").classes("hint-line").style("margin-top:8px"):
                     ui.icon("schedule")
                     ui.label(
@@ -132,16 +133,23 @@ class PlanPanel:
                     copy="Add a syllabus file above. The planner will turn it into "
                     "a spaced sequence of learning sessions and reviews.",
                 )
-            self.footer = ui.label("").classes("helper-text").style("margin-top:12px")
+            self.footer = ui.html("", sanitize=True).classes(
+                "helper-text panel-markdown"
+            ).style("margin-top:12px")
 
     # ------------------------------------------------------------------ data
+
+    @staticmethod
+    def _set_markdown(element: ui.html, text: str) -> None:
+        """Update a dynamic panel label through the shared reply renderer."""
+        element.set_content(render_reply(str(text)))
 
     async def refresh(self) -> None:
         try:
             entries = await self.host.call("plan_entries")
             weak = await self.host.call("weak_topics", 5)
         except Exception as exc:  # noqa: BLE001
-            self.note.set_text(f"Could not read the plan: {exc}")
+            self._set_markdown(self.note, f"Could not read the plan: {exc}")
             return
 
         self.schedule_wrap.clear()
@@ -191,7 +199,10 @@ class PlanPanel:
                     item = ui.element("span").classes("chip chip--amber")
                     with item:
                         ui.icon("priority_high")
-                        ui.label(f"{topic['topic']} · {topic['mastery']:.0%}")
+                        ui.html(
+                            render_inline(f"{topic['topic']} · {topic['mastery']:.0%}"),
+                            sanitize=True,
+                        ).classes("panel-markdown")
             else:
                 ui.label("No weak topics yet — take a quiz to build a profile.").classes(
                     "helper-text"
@@ -199,15 +210,17 @@ class PlanPanel:
 
         if entries:
             weak_names = ", ".join(w["topic"] for w in weak)
-            self.footer.set_text(
+            self._set_markdown(
+                self.footer,
                 f"{len(entries)} scheduled "
                 f"{'session' if len(entries) == 1 else 'sessions'} · "
                 f"{weeks} {'week' if weeks == 1 else 'weeks'}"
-                + (f" · weak topics boosted: {weak_names}" if weak_names else "")
+                + (f" · weak topics boosted: {weak_names}" if weak_names else ""),
             )
         else:
-            self.footer.set_text(
-                "No plan yet — build one from a syllabus file (txt, md or pdf)."
+            self._set_markdown(
+                self.footer,
+                "No plan yet — build one from a syllabus file (txt, md or pdf).",
             )
 
     def _render_schedule(self, entries: list[dict]) -> None:
@@ -234,8 +247,12 @@ class PlanPanel:
                             ui.label(f"Day +{entry['day_offset']}").classes(
                                 "session-day"
                             )
-                            ui.label(str(entry["topic"])).classes("session-topic")
-                            ui.label(str(entry["focus"])).classes("session-focus")
+                            ui.html(
+                                render_inline(str(entry["topic"])), sanitize=True
+                            ).classes("session-topic panel-markdown")
+                            ui.html(
+                                render_inline(str(entry["focus"])), sanitize=True
+                            ).classes("session-focus panel-markdown")
                             ui.label(str(entry["due_date"])[5:]).classes(
                                 "session-due"
                             )
@@ -262,26 +279,27 @@ class PlanPanel:
         self.busy = True
         self.build_btn.disable()
         self.adapt_btn.disable()
-        self.note.set_text("Building the schedule…")
+        self._set_markdown(self.note, "Building the schedule…")
         try:
             entries = await self.host.call("plan_build", path)
             weak = await self.host.call("weak_topics", 5)
         except SessionError as exc:
             ui.notify(str(exc), type="negative")
-            self.note.set_text(str(exc))
+            self._set_markdown(self.note, str(exc))
             return
         except Exception as exc:  # noqa: BLE001
             ui.notify(f"Plan build failed: {exc}", type="negative")
-            self.note.set_text(f"Plan build failed: {exc}")
+            self._set_markdown(self.note, f"Plan build failed: {exc}")
             return
         finally:
             self.busy = False
             self.build_btn.enable()
             self.adapt_btn.enable()
         boosted = ", ".join(w["topic"] for w in weak)
-        self.note.set_text(
+        self._set_markdown(
+            self.note,
             f"Plan built — {len(entries)} scheduled session(s)."
-            + (f" Weak topics boosted: {boosted}." if boosted else "")
+            + (f" Weak topics boosted: {boosted}." if boosted else ""),
         )
         ui.notify(f"Built {len(entries)} study sessions", type="positive")
         await self.refresh()
@@ -296,7 +314,7 @@ class PlanPanel:
             weak = await self.host.call("weak_topics", 5)
         except SessionError as exc:
             ui.notify(str(exc), type="warning")
-            self.note.set_text(str(exc))
+            self._set_markdown(self.note, str(exc))
             return
         except Exception as exc:  # noqa: BLE001
             ui.notify(f"Could not adapt the plan: {exc}", type="negative")
@@ -305,9 +323,10 @@ class PlanPanel:
             self.busy = False
             self.adapt_btn.enable()
         names = ", ".join(w["topic"] for w in weak) or "none"
-        self.note.set_text(
+        self._set_markdown(
+            self.note,
             f"Plan re-adapted for {len(weak)} weak topic(s): {names} "
-            f"({len(entries)} sessions)."
+            f"({len(entries)} sessions).",
         )
         ui.notify("Plan adapted to weak topics", type="positive")
         await self.refresh()

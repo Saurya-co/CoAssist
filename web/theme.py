@@ -1087,6 +1087,103 @@ kbd {
   line-height: 1.55;
 }
 
+/* Dynamic Plan/Progress copy rendered through web.formatting.render_reply. */
+.panel-markdown {
+  overflow-wrap: anywhere;
+}
+
+.panel-markdown > :first-child {
+  margin-top: 0 !important;
+}
+
+.panel-markdown > :last-child {
+  margin-bottom: 0 !important;
+}
+
+.panel-markdown p {
+  margin: 0;
+}
+
+.panel-markdown ul,
+.panel-markdown ol {
+  margin: 0;
+  padding-left: 1.2em;
+}
+
+.panel-markdown ul {
+  list-style: disc;
+}
+
+.panel-markdown ol {
+  list-style: decimal;
+}
+
+.panel-markdown li {
+  margin: 1px 0;
+}
+
+.panel-markdown li::marker {
+  color: var(--app-accent);
+  font-weight: 600;
+}
+
+.panel-markdown strong {
+  color: var(--app-text);
+  font-weight: 650;
+}
+
+.panel-markdown em {
+  color: var(--app-muted);
+}
+
+.panel-markdown code {
+  padding: 1px 4px;
+  border: 1px solid var(--app-border);
+  border-radius: 4px;
+  color: var(--app-cyan);
+  background: var(--app-surface-3);
+  font-family: "JetBrains Mono", "Cascadia Code", ui-monospace, monospace;
+  font-size: 0.92em;
+}
+
+.panel-markdown .math-inline {
+  color: var(--app-text);
+}
+
+.panel-markdown .math-block {
+  display: block;
+  margin: 8px 0;
+  padding: 8px 10px;
+  overflow-x: auto;
+  border: 1px solid var(--app-border);
+  border-radius: 8px;
+  background: var(--app-surface-3);
+  text-align: center;
+}
+
+.panel-markdown .katex-display {
+  margin: 0;
+}
+
+.panel-markdown .katex-error {
+  color: var(--app-pink);
+  font-family: var(--app-font);
+  font-size: 0.94em;
+}
+
+.chip > .panel-markdown {
+  display: inline-block;
+  min-width: 0;
+}
+
+.session-topic.panel-markdown,
+.session-focus.panel-markdown,
+.mastery-topic.panel-markdown {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+}
+
 .hint-line {
   display: flex;
   align-items: center;

@@ -59,6 +59,15 @@ view over the same local SQLite files.
 | Progress | per-topic mastery bars, weak topics, quiz accuracy |
 | System | quota ledger, session cost report, keys, model switcher, tool list |
 
+Replies are rendered as documents, not raw text: markdown (headings, lists,
+tables, code, quotes), and LaTeX equations typeset with a **vendored KaTeX**
+(`web/static/katex/`) so maths works with no network. The renderer in
+`web/formatting.py` also repairs the syntax models actually emit — `.` bullets
+become real lists, lost backslashes and unbalanced braces are fixed, and
+`$…$` / `$$…$$` / `\[…\]` / `\begin{align}…` all typeset (inline or as a
+centred block). Code samples are left literal, and script tags, event handlers
+and `javascript:` URLs are stripped before anything reaches the page.
+
 Shortcuts: `Ctrl+1…6` switch panel, `Ctrl+K` opens the command palette
 (search panels, study modes and actions), `Enter` sends a chat message
 (`Shift+Enter` for a newline), and the sidebar footer toggles the theme.
@@ -83,6 +92,7 @@ number and the model explains the result:
 | `circuit_tool` | dividers, Thevenin/Norton, RC step, exact SymPy nodal solve, superposition |
 | `circuit_sim` | RK4 transient simulation (RC/RL/RLC) reporting the error vs. the closed form |
 | `plotter` | PNG waveforms, Bode diagrams, phasor diagrams → `workspace/plots/` |
+| `doc_tool` | HTML documents → Word (`.docx`) and PDF exports, linked from the chat |
 
 ## Study companion
 

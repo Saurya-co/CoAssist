@@ -60,6 +60,10 @@ async def workspace_document(name: str) -> FileResponse:
         raise HTTPException(status_code=404, detail="Not found")
     if not target.is_file():
         raise HTTPException(status_code=404, detail="Not found")
+    # HTML is meant to be read in the browser; Word/PDF are handed over as
+    # downloads (``filename=`` adds ``Content-Disposition: attachment``).
+    if target.suffix.lower() in {".html", ".htm"}:
+        return FileResponse(target)
     return FileResponse(target, filename=target.name)
 
 # label, icon, shortcut, group

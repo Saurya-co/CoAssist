@@ -16,6 +16,13 @@ from web.formatting import render_reply
 PNG_RE = re.compile(r"[^\s\"'<>|]+\.png", re.IGNORECASE)
 # Documents written by ``doc_tool`` (HTML source plus Word/PDF exports).
 DOC_RE = re.compile(r"[^\s\"'<>|]+\.(?:html?|docx|pdf)\b", re.IGNORECASE)
+# Short labels for the artifacts ``doc_tool`` can leave behind.
+DOC_LABELS = {
+    "html": "Open HTML",
+    "htm": "Open HTML",
+    "docx": "Word (.docx)",
+    "pdf": "PDF",
+}
 
 MODE_META = {
     "general": {
@@ -104,6 +111,7 @@ class ChatPanel:
         self.busy = False
         self._last_render = 0.0
         self._tools: dict[str, list] = {}
+        self._doc_links: set[str] = set()
         self.scroll = None
         self.messages = None
         self.empty = None
@@ -462,6 +470,7 @@ class ChatPanel:
         self.buffer = ""
         self._last_render = 0.0
         self._tools = {}
+        self._doc_links = set()
         with self.messages:
             with ui.element("div").classes("message message--assistant"):
                 with ui.element("div").classes("message-avatar"):
@@ -566,7 +575,7 @@ class ChatPanel:
             return
         workspace = self.plots_dir.parent.resolve()
         shown: set[str] = set()
-        links: list[tuple[str, str]] = []
+        links: list[tuple[str, str, bool]] = []
         for raw in DOC_RE.findall(result):
             path = Path(raw)
             if not path.is_absolute():
@@ -582,19 +591,25 @@ class ChatPanel:
             shown.add(path.name)
             relative = path.relative_to(workspace).as_posix()
             suffix = path.suffix.lower().lstrip(".")
-            links.append((suffix.upper(), f"/workspace/docs/{relative}"))
+            href = f"/workspace/docs/{relative}"
+            if href in self._doc_links:
+                continue
+            label = DOC_LABELS.get(suffix, suffix.upper())
+            links.append((label, href, suffix not in {"html", "htm"}))
         if not links:
             return
         with self.tools_col:
             with ui.element("div").classes("doc-links"):
                 ui.icon("description").classes("doc-links__icon")
-                for label, href in links:
-                    ui.link(
-                        label,
-                        href,
-                        target="_blank",
-                        download=True,
-                    ).classes("doc-link")
+                for label, href, downloadable in links:
+                    self._doc_links.add(href)
+                    # HTML is served inline so it opens in a tab; Word/PDF get
+                    # the ``download`` attribute so the browser saves them
+                    # instead of navigating away from the chat workspace.
+                    link = ui.link(label, href, new_tab=True)
+                    link.classes("doc-link")
+                    if downloadable:
+                        link.props("download")
 
     def _note(self, text: str, classes: str = "") -> None:
         if self.notes_col is None:
@@ -606,6 +621,9 @@ class ChatPanel:
         text = self.buffer.strip() or (result.text or "").strip()
         self.buffer = text or "*No content returned.*"
         self._copy_text["value"] = text
+        # A model may mention the generated artifact in its final answer even
+        # when the tool result was collapsed; surface the same download links.
+        self._add_doc_links(text)
         if self.assistant_md is not None:
             self.assistant_md.set_content(render_reply(self.buffer))
         if self.assistant_bubble is not None:

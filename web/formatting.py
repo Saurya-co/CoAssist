@@ -50,6 +50,24 @@ _UNSAFE_TAG_RE = re.compile(
     r"</?(?:script|style|iframe|object|embed|form|meta|link)\b[^>]*>",
     re.IGNORECASE,
 )
+# Inline event handlers (``onclick=``, ``onerror=`` …) and ``javascript:``
+# URLs are stripped before the text reaches the browser.
+_EVENT_ATTR_RE = re.compile(
+    r"""\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)""",
+    re.IGNORECASE,
+)
+_JS_URL_RE = re.compile(
+    r"""\s+(?:href|src|xlink:href)\s*=\s*(?:"\s*javascript:[^"]*"|'\s*javascript:[^']*')""",
+    re.IGNORECASE,
+)
+
+# Fenced code blocks and inline code spans: their contents are examples, not
+# prose, so equations inside them must stay literal.
+_CODE_FENCE_RE = re.compile(
+    r"^[ \t]*(?P<fence>`{3,}|~{3,})[^\n]*\n.*?^[ \t]*(?P=fence)[ \t]*$",
+    re.MULTILINE | re.DOTALL,
+)
+_INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 
 # ---------------------------------------------------------------------------
 # equations
@@ -58,10 +76,14 @@ _UNSAFE_TAG_RE = re.compile(
 _DISPLAY_PATTERNS = (
     re.compile(r"\$\$(?P<tex>.+?)\$\$", re.DOTALL),
     re.compile(r"\\\[(?P<tex>.+?)\\\]", re.DOTALL),
+    # The whole environment is kept — ``align`` needs ``&`` and ``\\`` to
+    # work, so only the wrapper could be dropped, never the body.
     re.compile(
-        r"\\begin\{(?P<env>equation|align|gather|multline|eqnarray)\*?\}"
-        r"(?P<tex>.+?)"
-        r"\\end\{(?P=env)\*?\}",
+        r"(?P<tex>\\begin\{(?P<env>equation|align|aligned|alignedat|gather|"
+        r"gathered|multline|eqnarray|cases|dcases|rcases|array|matrix|"
+        r"pmatrix|bmatrix|Bmatrix|vmatrix|Vmatrix|split)\*?\}"
+        r".+?"
+        r"\\end\{(?P=env)\*?\})",
         re.DOTALL,
     ),
 )
@@ -128,10 +150,41 @@ def normalize_source(text: str) -> str:
     """Repair the small syntax mistakes models make in prose."""
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     text = _UNSAFE_TAG_RE.sub("", text)
+    text = _EVENT_ATTR_RE.sub("", text)
+    text = _JS_URL_RE.sub("", text)
     text = _ORDERED_RE.sub(
         lambda match: f"{match.group('indent')}{match.group('number')}. ", text
     )
     text = _BULLET_RE.sub(lambda match: f"{match.group('indent')}- ", text)
+    return text
+
+
+def _mask_code(text: str) -> tuple[str, dict[str, str]]:
+    """Replace code blocks with placeholders so their content is left alone.
+
+    Equations written inside a code sample (``$x^2$``) are examples, not
+    prose — they must stay literal.  The placeholders are put back right
+    after the equation pass, so markdown still renders the code as code.
+    """
+    blocks: dict[str, str] = {}
+    index = 0
+
+    def store(match: re.Match[str]) -> str:
+        nonlocal index
+        token = f"xXcodeblock{index}xX"
+        blocks[token] = match.group(0)
+        index += 1
+        return token
+
+    text = _CODE_FENCE_RE.sub(store, text)
+    text = _INLINE_CODE_RE.sub(store, text)
+    return text, blocks
+
+
+def _unmask_code(text: str, blocks: dict[str, str]) -> str:
+    """Put the masked code blocks back."""
+    for token, block in blocks.items():
+        text = text.replace(token, block)
     return text
 
 
@@ -164,26 +217,28 @@ def _extract_equations(text: str) -> tuple[str, list[Equation]]:
         )
         return token
 
-    for pattern in _DISPLAY_PATTERNS:
-        text = pattern.sub(lambda match: store(match, True), text)
-    for pattern in _INLINE_PATTERNS:
-        text = pattern.sub(lambda match: store(match, False), text)
-
     def bare(match: re.Match[str]) -> str:
         if not _looks_like_tex(match.group("tex")):
             return match.group(0)
-        line_start = text.rfind("\n", 0, match.start()) + 1
-        line_end = text.find("\n", match.end())
+        line_start = masked.rfind("\n", 0, match.start()) + 1
+        line_end = masked.find("\n", match.end())
         if line_end < 0:
-            line_end = len(text)
+            line_end = len(masked)
         standalone = (
-            not text[line_start : match.start()].strip()
-            and not text[match.end() : line_end].strip()
+            not masked[line_start : match.start()].strip()
+            and not masked[match.end() : line_end].strip()
         )
         return store(match, standalone)
 
-    text = _BARE_BRACKET_RE.sub(bare, text)
-    return text, equations
+    # Code samples are masked first: an equation inside a code block is an
+    # example, not prose, so it must stay literal.
+    masked, blocks = _mask_code(text)
+    for pattern in _DISPLAY_PATTERNS:
+        masked = pattern.sub(lambda match: store(match, True), masked)
+    for pattern in _INLINE_PATTERNS:
+        masked = pattern.sub(lambda match: store(match, False), masked)
+    masked = _BARE_BRACKET_RE.sub(bare, masked)
+    return _unmask_code(masked, blocks), equations
 
 
 _BLOCK_SPAN_RE = re.compile(
@@ -268,6 +323,19 @@ def render_reply(text: str) -> str:
             rendered = rendered.replace(f"<p>{equation.placeholder}</p>", block)
         rendered = rendered.replace(equation.placeholder, block)
     return _hoist_blocks(rendered)
+
+
+def render_inline(text: str) -> str:
+    """Render a short dynamic label without the outer paragraph wrapper.
+
+    Plan/Progress panels put topic names and status lines inside chips and
+    compact rows.  ``render_reply`` is still used so markdown and equations
+    behave consistently, but a single paragraph is unwrapped so the label
+    keeps the surrounding line box.
+    """
+    rendered = render_reply(text or "")
+    match = re.fullmatch(r"\s*<p>(.*?)</p>\s*", rendered, re.DOTALL)
+    return match.group(1) if match else rendered
 
 
 def has_equation(text: str) -> bool:

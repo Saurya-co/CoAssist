@@ -149,7 +149,8 @@ truncation.
 | Quota ledger | `core/quota.py` | ✅ SQLite: RPM/24h counters, TTFT history, token usage, cooldowns, header rate state |
 | Cache | `core/cache.py` | ✅ Exact (input-state hash) + semantic (pluggable embedder, pure-Python default) |
 | Tool registry | `core/tools/registry.py` | ✅ Typed `ToolSpec`, JSON schemas, error-normalizing `execute()`, shared context injection, 4000-char result cap |
-| Tools | `core/tools/{sympy,unit,exec,files}_tool.py` | ✅ 4 tools, 12 actions — see ROADMAP M1 |
+| Tools | `core/tools/{sympy,unit,exec,files,doc}_tool.py` | ✅ 5 tools, 15 actions — see ROADMAP M1 |
+| Document tool | `core/tools/doc_tool.py` | ✅ HTML documents → Word (`.docx`, minimal OOXML) and PDF (matplotlib Agg) exports |
 | Agent loop | `core/agent.py` | ✅ Step budget, parallel tools, failover reporting, cache integration, verify-once escalation |
 | Memory | `core/memory.py` | ✅ SQLite persistence, windowed load, `_sanitize` for API-valid history |
 | CLI | `cli/main.py` | ✅ streaming chat, `/ingest` `/docs` `/reindex` `/mode` `/quiz` `/plan` `/profile` `/cost` `/tools` `/keys` `/model` `/status` `/clear` `/help` |
@@ -164,7 +165,10 @@ truncation.
 | EE tool specs | `ee/tools.py` | ✅ M4: `phasor_tool`, `circuit_tool`, `circuit_sim`, `plotter` (22 actions total) |
 | Student profile | `study/profile.py` | ✅ M4: SQLite topics/mastery, SM-2 scheduling, quiz items/attempts, plan storage |
 | Quiz + plan | `study/quiz.py`, `study/planner.py` | ✅ M4: grounded MCQ generation/grading, syllabus parsing, spaced schedule + adaptation |
-| Eval suite | `eval/` | 🟡 M5 in progress: smoke tests `eval/smoke_m0.py` … `eval/smoke_m5.py` (7/34/56/60/109/20 checks) + `eval/tune_scheduler.py` (ledger-driven scheduler proposals, never auto-applied) |
+| Web workspace | `web/` | ✅ NiceGUI desktop app: chat/library/quiz/plan/progress/system panels over the same `Session` |
+| Reply renderer | `web/formatting.py` | ✅ Markdown → HTML, bullet/LaTeX repair, inline vs. display equation extraction, sanitiser rules |
+| Math typesetting | `web/static/katex/`, `web/static/math.js` | ✅ Vendored KaTeX 0.16.11 (offline), MutationObserver re-render during streaming |
+| Eval suite | `eval/` | 🟡 M5 in progress: smoke tests `eval/smoke_m0.py` … `eval/smoke_m5.py`, `eval/smoke_web.py` (7/34/56/60/109/20/39 checks) + `eval/tune_scheduler.py` (ledger-driven scheduler proposals, never auto-applied) |
 
 ## Key interfaces
 
