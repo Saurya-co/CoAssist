@@ -221,7 +221,18 @@ class StudyStore:
                     )
         return doc_id
 
-    def delete_document(self, doc_id: int) -> None:
+    def delete_document(self, doc_id: int) -> dict | None:
+        """Delete a document and all of its chunks, FTS rows and vectors.
+
+        Returns the deleted document row, or None if the id is unknown.
+        """
+        row = self._conn.execute(
+            "SELECT id, title, path, pages, chunk_count FROM documents WHERE id=?",
+            (doc_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        doc = dict(row)
         ids = [
             int(r[0])
             for r in self._conn.execute(
@@ -244,6 +255,7 @@ class StudyStore:
                         pass
                 self._conn.execute(f"DELETE FROM chunks WHERE id IN ({marks})", ids)
             self._conn.execute("DELETE FROM documents WHERE id=?", (doc_id,))
+        return doc
 
     def list_documents(self) -> list[dict]:
         rows = self._conn.execute(

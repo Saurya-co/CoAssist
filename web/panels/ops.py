@@ -43,20 +43,14 @@ class OpsPanel:
         self._build()
 
     def _build(self) -> None:
-        header = PageHeader(
+        # Global refresh lives in the shell — no panel-level duplicate.
+        PageHeader(
             "Operations",
             "System",
             "Inspect provider health, the hard $0 guard, model selection and the "
             "tools the agent can call. Everything here is local unless you add a key.",
             icon="settings",
         )
-        with header.actions:
-            action_button(
-                "Refresh all",
-                icon="refresh",
-                on_click=self.refresh,
-                variant="secondary",
-            )
 
         with ui.element("div").classes("metric-grid"):
             self.guard_metric = MetricCard(

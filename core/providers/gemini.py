@@ -25,6 +25,7 @@ from .base import (
     ProviderError,
     RateInfo,
     RateLimitError,
+    RequestTooLargeError,
     TextDelta,
     ToolCall,
     ToolCallsDone,
@@ -36,6 +37,15 @@ from .base import (
 # ["string", "number"] from our OpenAI-shaped tool schemas are rejected
 # with a 400, so we collapse them to one type per property.
 _GEMINI_TYPES = frozenset({"string", "number", "integer", "boolean", "array", "object"})
+
+
+class ThoughtSignatureError(ProviderError):
+    """HTTP 400 — a replayed functionCall part lost its thoughtSignature.
+
+    Gemini 3.x requires every functionCall in a turn to carry the signature
+    that turn produced. We recover by rebuilding the request without any
+    functionCall we cannot sign, instead of surfacing the 400 to the user.
+    """
 
 
 def _gemini_type(types: list) -> str | None:
@@ -68,13 +78,43 @@ def _gemini_schema(schema):
     return out
 
 
-def to_gemini_payload(messages: list[Message], tools: list[dict] | None) -> dict:
+def _signature_for(m: Message, tc: ToolCall) -> str | None:
+    """Best signature available for replaying `tc` inside message `m`."""
+    if tc.thought_signature:
+        return tc.thought_signature
+    return m.thought_signature
+
+
+def to_gemini_payload(
+    messages: list[Message],
+    tools: list[dict] | None,
+    *,
+    drop_unsigned: bool = False,
+) -> dict:
+    """Build the Gemini `streamGenerateContent` body.
+
+    `drop_unsigned` omits functionCall parts we have no signature for (and
+    their functionResponses). Used only when Gemini has just rejected the
+    request for a missing signature — replaying an unsigned call is guaranteed
+    to 400 again, while an incomplete tool exchange degrades gracefully.
+    """
     system_texts = [m.content for m in messages if m.role == "system"]
+
+    unsigned_ids: set[str] = set()
+    if drop_unsigned:
+        for m in messages:
+            if m.role == "assistant" and m.tool_calls:
+                for tc in m.tool_calls:
+                    if not _signature_for(m, tc):
+                        unsigned_ids.add(tc.id)
+
     contents: list[dict] = []
     for m in messages:
         if m.role == "system":
             continue
         if m.role == "tool":
+            if m.tool_call_id and m.tool_call_id in unsigned_ids:
+                continue  # orphaned functionResponse is a 400 as well
             contents.append(
                 {
                     "role": "user",
@@ -94,12 +134,16 @@ def to_gemini_payload(messages: list[Message], tools: list[dict] | None) -> dict
             parts.append({"text": m.content})
         if m.role == "assistant" and m.tool_calls:
             for tc in m.tool_calls:
+                if tc.id in unsigned_ids:
+                    continue
                 # Gemini's FunctionCall field is `args`, not `arguments`.
                 call_part = {"functionCall": {"name": tc.name, "args": tc.arguments}}
-                if tc.thought_signature:
-                    # Gemini 3.x rejects functionCall parts without the
-                    # thoughtSignature that the model emitted.
-                    call_part["thoughtSignature"] = tc.thought_signature
+                # Gemini 3.x rejects functionCall parts without the
+                # thoughtSignature the turn produced; the signature can sit on
+                # a sibling text/thought part, so fall back to the message.
+                signature = _signature_for(m, tc)
+                if signature:
+                    call_part["thoughtSignature"] = signature
                 parts.append(call_part)
         if parts:
             contents.append(
@@ -156,74 +200,110 @@ class GeminiProvider(Provider):
         self.last_ttft_ms = None
         self.last_usage = None
         t0 = time.monotonic()
+        retrying = False
+        cm = None
+        resp = None
         try:
-            with self._client.stream(
-                "POST",
-                f"/models/{model}:streamGenerateContent",
-                params={"alt": "sse", "key": key},
-                json=payload,
-            ) as resp:
-                self.last_rate_info = parse_rate_headers(resp.headers)
-                if resp.status_code != 200:
-                    body = resp.read().decode(errors="replace")
-                    if resp.status_code == 429:
-                        raise RateLimitError(
-                            f"{self.name}: rate limited (429). {body[:200]}",
-                            retry_after=self.last_rate_info.retry_after,
-                        )
-                    if resp.status_code in (401, 403):
-                        raise AuthError(
-                            f"{self.name}: auth failed ({resp.status_code}). {body[:200]}"
-                        )
-                    raise ProviderError(
-                        f"{self.name}: HTTP {resp.status_code}. {body[:300]}"
+            # A signature-less replayed functionCall is rejected before any
+            # bytes stream, so the first attempt can be rebuilt and re-sent
+            # without ever having yielded an event.
+            while resp is None:
+                cm = self._client.stream(
+                    "POST",
+                    f"/models/{model}:streamGenerateContent",
+                    params={"alt": "sse", "key": key},
+                    json=payload,
+                )
+                candidate = cm.__enter__()
+                self.last_rate_info = parse_rate_headers(candidate.headers)
+                if candidate.status_code == 200:
+                    resp = candidate
+                    break
+                body = candidate.read().decode(errors="replace")
+                exc = self._error_for(candidate.status_code, body, self.last_rate_info)
+                cm.__exit__(type(exc), exc, exc.__traceback__)
+                cm = None
+                if not retrying and isinstance(exc, ThoughtSignatureError):
+                    retrying = True
+                    payload = to_gemini_payload(
+                        messages, tools, drop_unsigned=True
                     )
-                for line in resp.iter_lines():
-                    if not line.startswith("data:"):
-                        continue
-                    try:
-                        obj = json.loads(line[5:].strip())
-                    except json.JSONDecodeError:
-                        continue
-                    if "error" in obj:
-                        raise ProviderError(
-                            f"{self.name}: stream error: {obj['error']}"
+                    continue
+                raise exc
+            if resp is None or cm is None:  # pragma: no cover - loop invariant
+                raise ProviderError(f"{self.name}: empty response")
+            for line in resp.iter_lines():
+                if not line.startswith("data:"):
+                    continue
+                try:
+                    obj = json.loads(line[5:].strip())
+                except json.JSONDecodeError:
+                    continue
+                if "error" in obj:
+                    err = obj["error"]
+                    msg = (
+                        err.get("message", str(err))
+                        if isinstance(err, dict)
+                        else str(err)
+                    )
+                    if "thought_signature" in str(msg):
+                        raise ThoughtSignatureError(f"{self.name}: {msg}")
+                    raise ProviderError(f"{self.name}: stream error: {msg}")
+                meta = obj.get("usageMetadata")
+                if meta:
+                    self.last_usage = {
+                        "prompt_tokens": meta.get("promptTokenCount"),
+                        "completion_tokens": meta.get("candidatesTokenCount"),
+                    }
+                for cand in obj.get("candidates", []):
+                    parts = (cand.get("content") or {}).get("parts", [])
+                    # Signatures may sit on a sibling text or `thought: true`
+                    # part rather than on the functionCall itself. Capture the
+                    # turn's first signature and backfill it onto every call
+                    # that arrived unsigned — otherwise the next replay of this
+                    # turn is rejected with a missing-signature 400.
+                    turn_signature: str | None = None
+                    for p in parts:
+                        found = p.get("thoughtSignature") or (
+                            (p.get("functionCall") or {}).get("thoughtSignature")
                         )
-                    meta = obj.get("usageMetadata")
-                    if meta:
-                        self.last_usage = {
-                            "prompt_tokens": meta.get("promptTokenCount"),
-                            "completion_tokens": meta.get("candidatesTokenCount"),
-                        }
-                    for cand in obj.get("candidates", []):
-                        for part in (cand.get("content") or {}).get("parts", []):
-                            text = part.get("text")
-                            if text:
-                                if self.last_ttft_ms is None:
-                                    self.last_ttft_ms = (time.monotonic() - t0) * 1000
-                                yield TextDelta(text)
-                            fc = part.get("functionCall")
-                            if fc:
-                                if self.last_ttft_ms is None:
-                                    self.last_ttft_ms = (time.monotonic() - t0) * 1000
-                                args = fc.get("args") or fc.get("arguments") or {}
-                                if not isinstance(args, dict):
-                                    try:
-                                        args = json.loads(args)
-                                    except (json.JSONDecodeError, TypeError):
-                                        args = {"_raw": str(args)}
-                                calls.append(
-                                    ToolCall(
-                                        id=f"call_{len(calls)}_{fc.get('name', 'tool')}",
-                                        name=fc.get("name", "tool"),
-                                        arguments=args,
-                                        thought_signature=part.get("thoughtSignature")
-                                        or fc.get("thoughtSignature"),
-                                    )
+                        if found and not turn_signature:
+                            turn_signature = found
+                    for part in parts:
+                        if part.get("thought"):
+                            continue  # internal reasoning — never shown
+                        text = part.get("text")
+                        if text:
+                            if self.last_ttft_ms is None:
+                                self.last_ttft_ms = (time.monotonic() - t0) * 1000
+                            yield TextDelta(text)
+                        fc = part.get("functionCall")
+                        if fc:
+                            if self.last_ttft_ms is None:
+                                self.last_ttft_ms = (time.monotonic() - t0) * 1000
+                            args = fc.get("args") or fc.get("arguments") or {}
+                            if not isinstance(args, dict):
+                                try:
+                                    args = json.loads(args)
+                                except (json.JSONDecodeError, TypeError):
+                                    args = {"_raw": str(args)}
+                            calls.append(
+                                ToolCall(
+                                    id=f"call_{len(calls)}_{fc.get('name', 'tool')}",
+                                    name=fc.get("name", "tool"),
+                                    arguments=args,
+                                    thought_signature=(
+                                        part.get("thoughtSignature")
+                                        or fc.get("thoughtSignature")
+                                        or turn_signature
+                                    ),
                                 )
+                            )
         except httpx.HTTPError as exc:
             raise ProviderError(f"{self.name}: network error: {exc}") from exc
         finally:
+            if cm is not None and resp is not None:
+                cm.__exit__(None, None, None)
             self.last_latency_ms = (time.monotonic() - t0) * 1000
             if self.last_ttft_ms is None:
                 self.last_ttft_ms = self.last_latency_ms
@@ -235,6 +315,21 @@ class GeminiProvider(Provider):
 
         if calls:
             yield ToolCallsDone(calls)
+
+    @staticmethod
+    def _error_for(status: int, body: str, rate: RateInfo | None) -> ProviderError:
+        if status == 429:
+            return RateLimitError(
+                f"gemini: rate limited (429). {body[:400]}",
+                retry_after=rate.retry_after if rate else None,
+            )
+        if status == 413:
+            return RequestTooLargeError(f"gemini: request too large (413). {body[:400]}")
+        if status in (401, 403):
+            return AuthError(f"gemini: auth failed ({status}). {body[:400]}")
+        if status == 400 and "thought_signature" in body:
+            return ThoughtSignatureError(f"gemini: {body[:400]}")
+        return ProviderError(f"gemini: HTTP {status}. {body[:400]}")
 
     def close(self) -> None:
         self._client.close()

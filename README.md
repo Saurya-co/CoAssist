@@ -9,7 +9,7 @@ Efficiency is measured in **quota, tokens, and latency** — not dollars.
 
 ## Status
 
-✅ **M4 complete** (2026-11-24) — EE tools (phasor, circuits, plots), quiz mode, plan mode. 🚧 **M5 in progress** — eval suite, regression gate, tuning.
+✅ **M5 complete** (2026-11-29) — eval suite, regression gate, tuning. 🚧 **M6 in progress** — integrations: web search/fetch, literature search, MCP client, git/GitHub tools, Ollama local tier, transcribe + LaTeX OCR (see docs/ROADMAP.md M6, docs/INTEGRATIONS.md).
 
 ## Quickstart
 
@@ -24,6 +24,8 @@ uv sync
 # 2. Add at least ONE free API key
 Copy-Item .env.example .env
 #    edit .env — recommended first key: OpenRouter (https://openrouter.ai/keys)
+#    ...or add NO key at all: run Ollama locally (http://127.0.0.1:11434)
+#    and the agent falls back to it (tier 3 "local", DECISIONS #018).
 
 # 3. Chat
 uv run python -m cli.main
@@ -31,17 +33,19 @@ uv run python -m cli.main
 # 3b. Desktop app (same features, native window)
 uv run python -m web.main
 
-# 4. Study companion (optional) — ingest your own PDFs, then /mode solve
+# 4. Study companion (optional) — ingest your own PDFs, text transcripts,
+#    audio/video or images, then /mode solve
 uv run python -m study.ingest "C:\books\circuits.pdf"
+uv run python -m study.ingest "C:\recordings\lecture.mp3"
 ```
 
 (`uv run agentic` also works on machines without Smart App Control.)
 
-In the CLI: `/ingest <pdf>` (also `/docs`, `/reindex`), `/mode solve|tutor|quiz|plan`,
+In the CLI: `/ingest <file>` (also `/docs`, `/reindex`), `/mode solve|tutor|quiz|plan`,
 `/quiz <topic>`, `/quiz stats`, `/plan <file>`, `/plan show|adapt`, `/profile`,
 `/cost` (session efficiency: tokens, latency, cache hit rate, $0),
-`/status` (quota ledger + study state), `/keys`, `/model`, `/tools`, `/help`,
-`/exit`.
+`/status` (quota ledger + study state), `/keys`, `/model`, `/tools`, `/mcp`,
+`/help`, `/exit`.
 
 ## Desktop app
 
@@ -125,9 +129,10 @@ number and the model explains the result:
 |---|---|
 | [VISION](docs/VISION.md) | Mission, core principles, the complete spec |
 | [ARCHITECTURE](docs/ARCHITECTURE.md) | System design, agent loop, component map |
-| [ROADMAP](docs/ROADMAP.md) | Milestones M0–M5, each ends runnable |
+| [ROADMAP](docs/ROADMAP.md) | Milestones M0–M6, each ends runnable |
 | [PROVIDERS](docs/PROVIDERS.md) | Free-tier pool, signup links, quota notes |
 | [DECISIONS](docs/DECISIONS.md) | Architecture decision records |
+| [INTEGRATIONS](docs/INTEGRATIONS.md) | M6 research: verified free tiers for web search, literature search, MCP, local AI and EE stack |
 
 ## Repo layout
 

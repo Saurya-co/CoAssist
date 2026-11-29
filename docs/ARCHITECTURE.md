@@ -151,15 +151,29 @@ truncation.
 | Tool registry | `core/tools/registry.py` | ✅ Typed `ToolSpec`, JSON schemas, error-normalizing `execute()`, shared context injection, 4000-char result cap |
 | Tools | `core/tools/{sympy,unit,exec,files,doc}_tool.py` | ✅ 5 tools, 15 actions — see ROADMAP M1 |
 | Document tool | `core/tools/doc_tool.py` | ✅ HTML documents → Word (`.docx`, minimal OOXML) and PDF (matplotlib Agg) exports |
+| Web search/fetch | `core/web.py` | ✅ M6a: `web_search`/`web_fetch`, keyless-first chain (ddgs → SearXNG → Brave/Tavily), SQLite TTL cache at data/web.db |
+| Literature search | `core/literature.py` | ✅ M6a: Wikipedia / arXiv / OpenAlex / Semantic Scholar / Crossref, all no-key |
+| MCP client | `core/mcp_client.py` | ✅ M6a: config-driven stdio/HTTP MCP servers → `ToolSpec`s, graceful degradation |
+| Ollama adapter | `core/providers/ollama.py` | ✅ M6c: OpenAI-compat at `127.0.0.1:11434/v1`, keyless, **tier 3 = local** fallback (probe `/api/tags`, absent server → not a candidate) |
+| Git / GitHub tools | `core/tools/{git,github}_tool.py` | ✅ M6b: sandboxed local git (no network verbs) + read-only GitHub REST (search/issues/PRs/files) |
+| Transcribe tool | `core/tools/transcribe_tool.py` | ✅ M6c: faster-whisper CPU int8 + ffmpeg → `workspace/transcripts/*.txt`, feeds the study RAG pipeline |
+| LaTeX OCR tool | `core/tools/latex_ocr.py` | ✅ M6c: pix2tex image → LaTeX + best-effort SymPy parse; used for scanned-PDF OCR in `study/ingest.py` |
 | Agent loop | `core/agent.py` | ✅ Step budget, parallel tools, failover reporting, cache integration, verify-once escalation |
 | Memory | `core/memory.py` | ✅ SQLite persistence, windowed load, `_sanitize` for API-valid history |
-| CLI | `cli/main.py` | ✅ streaming chat, `/ingest` `/docs` `/reindex` `/mode` `/quiz` `/plan` `/profile` `/cost` `/tools` `/keys` `/model` `/status` `/clear` `/help` |
-| PDF ingestion | `study/ingest.py`, `study/chunking.py` | ✅ PyMuPDF extraction, scanned-PDF detection, header/footer removal, de-hyphenation, section metadata, sha256 dedup/force |
+| CLI | `cli/main.py` | ✅ streaming chat, `/ingest` `/docs` `/reindex` `/mode` `/quiz` `/plan` `/profile` `/cost` `/tools` `/keys` `/model` `/mcp` `/status` `/clear` `/help` |
+| PDF ingestion | `study/ingest.py`, `study/chunking.py` | ✅ PyMuPDF extraction, scanned-PDF detection + OCR (M6c), header/footer removal, de-hyphenation, section metadata, sha256 dedup/force; `.txt`/`.md` transcripts, audio/video (transcribed) and images (OCR'd) ingest via `study/ingest` too |
 | Embeddings | `study/embeddings.py` | ✅ MiniLM CPU (384-d, lazy), pure-Python hashing fallback |
 | Study store | `study/store.py` | ✅ SQLite: documents/chunks, cosine KNN (sqlite-vec or brute force), FTS5 BM25, hybrid RRF, model-change guard + reindex |
 | RAG + citations | `study/rag.py`, `study/citations.py` | ✅ `rag_search` tool with page/section citations; provenance verifier |
 | Study modes | `study/prompts.py`, `study/service.py` | ✅ solve (worked + verified), tutor (Socratic hints), quiz, plan system prompts; lazy study service |
 | EE math | `ee/phasor.py`, `ee/circuits.py` | ✅ M4: AC steady state + DC circuit analysis (SymPy nodal, Thevenin/Norton, superposition) |
+| Circuit schematics | `ee/schematic.py` | ✅ M6d: schemdraw netlist → SVG/PNG |
+| Control systems | `ee/control.py` | ✅ M6d: python-control tf/ss, Bode/Nyquist/root-locus, margins, LQR |
+| Signals | `ee/signals.py` | ✅ M6d: scipy FFT, FIR/IIR design, filtering, Nyquist check |
+| Logic | `ee/logic.py` | ✅ M6d: sympy truth tables, SOP/POS minimization |
+| Power flow | `ee/powerflow.py` | ✅ M6d: pandapower load flow (optional dep) |
+| SPICE | `ee/spice.py` | ✅ M6d: PySpice/ngspice AC sweep (availability-gated, DECISIONS #011) |
+| Quiz export | `study/quiz.py` | ✅ M6d: genanki SM-2 items → Anki `.apkg` (`/quiz export`) |
 | EE simulator | `ee/sim.py` | ✅ M4: RK4 transient simulator with closed-form cross-check (DECISIONS #011) |
 | Plotter | `ee/plotter.py` | ✅ M4: matplotlib Agg — waveform, Bode, phasor PNGs in `workspace/plots/` |
 | EE tool specs | `ee/tools.py` | ✅ M4: `phasor_tool`, `circuit_tool`, `circuit_sim`, `plotter` (22 actions total) |
@@ -168,7 +182,7 @@ truncation.
 | Web workspace | `web/` | ✅ NiceGUI desktop app: chat/library/quiz/plan/progress/system panels over the same `Session` |
 | Reply renderer | `web/formatting.py` | ✅ Markdown → HTML, bullet/LaTeX repair, inline vs. display equation extraction, sanitiser rules |
 | Math typesetting | `web/static/katex/`, `web/static/math.js` | ✅ Vendored KaTeX 0.16.11 (offline), MutationObserver re-render during streaming |
-| Eval suite | `eval/` | 🟡 M5 in progress: smoke tests `eval/smoke_m0.py` … `eval/smoke_m5.py`, `eval/smoke_web.py` (7/34/56/60/109/20/39 checks) + `eval/tune_scheduler.py` (ledger-driven scheduler proposals, never auto-applied) |
+| Eval suite | `eval/` | ✅ M5 complete: smoke tests `eval/smoke_m0.py` … `eval/smoke_m5.py`, `eval/smoke_web.py` (7/34/56/60/109/20/39 checks) + `eval/tune_scheduler.py` (ledger-driven scheduler proposals, never auto-applied); M6a: `eval/smoke_m6.py` (46 offline checks) + m6 category in `eval/bench_m5.py` (6 tasks) |
 
 ## Key interfaces
 

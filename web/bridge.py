@@ -77,6 +77,20 @@ class SessionHost:
         )
         self._session: Session | None = None
         self.error: str | None = None
+        # Worker-side: True while a job is actually running on the session
+        # thread. A cancelled asyncio task cannot stop that thread, so after a
+        # UI timeout this stays True until the orphaned turn really finishes —
+        # and the next turn waits instead of queueing behind it.
+        self._busy = False
+        # UI-side: True from submitting a turn until its await settles, which
+        # closes the race where two clicks land before the worker starts.
+        self.turn_inflight = False
+        self.ui_timeout: float = 600.0
+
+    @property
+    def busy(self) -> bool:
+        """A session call is running (or an orphaned turn is still draining)."""
+        return self._busy
 
     # ------------------------------------------------------------- lifecycle
 
@@ -106,7 +120,7 @@ class SessionHost:
     # ------------------------------------------------------------------ calls
 
     def _create(self) -> Session:
-        return Session(
+        session = Session(
             events=SessionEvents(
                 text=lambda delta: self.bus.publish(Event("text", {"text": delta})),
                 tool=lambda name, args: self.bus.publish(
@@ -123,11 +137,22 @@ class SessionHost:
                 ),
             )
         )
+        # A multi-provider failover can spend one request_timeout per provider,
+        # so the UI ceiling lives above the per-request one and is not fixed.
+        self.ui_timeout = float(getattr(session.config, "ui_timeout", 600.0))
+        return session
+
+    def _run(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        self._busy = True
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            self._busy = False
 
     async def _submit(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(
-            self._executor, functools.partial(fn, *args, **kwargs)
+            self._executor, functools.partial(self._run, fn, *args, **kwargs)
         )
 
     async def call(self, method: str, *args: Any, **kwargs: Any) -> Any:
@@ -187,7 +212,37 @@ async def call_with_events(
 
     The returned value is the session method's return value; exceptions are
     re-raised on the UI thread after any pending events were delivered.
+
+    A hard timeout keeps the UI from staying stuck at "Thinking" when the
+    model backend never returns; the caller surfaces the error instead.
+
+    The timeout is a *UI* ceiling only: `task.cancel()` cannot interrupt the
+    worker thread that is already streaming, so on expiry we leave the turn
+    running and refuse to queue a second one behind it until it drains.
     """
+    if host.turn_inflight or host.busy:
+        raise TimeoutError(
+            "still working on the previous request — wait for it to finish"
+        )
+    host.turn_inflight = True
     task = asyncio.create_task(host.call(method, *args, **kwargs))
-    await pump(task, queue, handler)
+    try:
+        # Deliver live events while the call runs, then return its result.
+        await asyncio.wait_for(pump(task, queue, handler), timeout=host.ui_timeout)
+    except asyncio.TimeoutError:
+        # Do NOT cancel: the underlying thread keeps going either way, and a
+        # cancelled task would raise when it later completes.
+        task.add_done_callback(_swallow_orphan)
+        raise TimeoutError(
+            f"the model backend did not respond within {int(host.ui_timeout)}s"
+            " — it may still be running; try again shortly"
+        )
+    finally:
+        host.turn_inflight = False
     return task.result()
+
+
+def _swallow_orphan(task: asyncio.Task) -> None:
+    """Retrieve (and discard) a late exception so it is not logged as leaked."""
+    if not task.cancelled():
+        task.exception()

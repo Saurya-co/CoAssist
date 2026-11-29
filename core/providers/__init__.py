@@ -17,12 +17,14 @@ from .base import (
 )
 from .gemini import GeminiProvider
 from .groq import GroqProvider
+from .ollama import OllamaProvider
 from .openrouter import OpenRouterProvider
 
 _ADAPTERS: dict[str, type[Provider]] = {
     "openrouter": OpenRouterProvider,
     "groq": GroqProvider,
     "gemini": GeminiProvider,
+    "ollama": OllamaProvider,
 }
 
 __all__ = [

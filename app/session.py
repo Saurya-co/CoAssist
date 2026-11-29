@@ -33,15 +33,29 @@ from core.config import AppConfig, load_config
 from core.memory import Memory
 from core.providers import Provider, ProviderError, build_providers
 from core.quota import QuotaLedger
+from core.literature import LiteratureService, make_literature_tool
+from core.mcp_client import MCPClientManager
 from core.scheduler import Scheduler
 from core.tools import ToolRegistry, build_default_registry
-from ee import CIRCUIT_SPEC, PHASOR_SPEC, PLOTTER_SPEC, SIM_SPEC
+from core.web import WebService, WebStore, make_web_tools
+from ee import (
+    CIRCUIT_SPEC,
+    CONTROL_SPEC,
+    LOGIC_SPEC,
+    PHASOR_SPEC,
+    PLOTTER_SPEC,
+    POWERFLOW_SPEC,
+    SIGNALS_SPEC,
+    SIM_SPEC,
+    SCHEMATIC_SPEC,
+    SPICE_SPEC,
+)
 from study import StudyError, StudyService
 from study.citations import verify_citations
 from study.planner import adapt_schedule, build_schedule, parse_syllabus
 from study.profile import PlanEntry, QuizItem, StudentProfile
 from study.prompts import system_prompt_for
-from study.quiz import QuizManager, ground_item, parse_quiz_json
+from study.quiz import QuizManager, export_apkg, ground_item, parse_quiz_json
 
 __all__ = ["Session", "SessionError", "SessionEvents", "MODES"]
 
@@ -133,6 +147,14 @@ class Session:
 
         self.ledger = QuotaLedger(self.state_dir / "ledger.db")
         self.cache = Cache(self.state_dir / "cache.db", self.config.cache_cfg)
+        self.web_store = WebStore(self.state_dir / "web.db")
+        self.web = WebService(self.config.web_cfg, self.web_store)
+        self.literature = LiteratureService(
+            timeout=self.config.web_cfg.timeout,
+            contact_email=self.config.web_cfg.contact_email,
+            store=self.web_store,
+        )
+        self.mcp = MCPClientManager(self.config.mcp_cfg)
         self.scheduler = Scheduler(
             self.providers,
             self.config.scheduler_order,
@@ -147,10 +169,31 @@ class Session:
         self.mode = "general"
         self.study = StudyService(self.config.study_cfg, status=self._on_study_status)
         self.profile = StudentProfile(self.config.study_cfg.db_path)
+        mcp_specs: list = []
+        if self.config.mcp_cfg.servers:
+            try:
+                mcp_specs = self.mcp.refresh()
+            except Exception:  # noqa: BLE001 - MCP is additive, never fatal
+                mcp_specs = []
         self.registry = build_default_registry(
             self.config.workspace,
             rag_tool=self.study.tool(),
-            extra_tools=[PHASOR_SPEC, CIRCUIT_SPEC, SIM_SPEC, PLOTTER_SPEC],
+            extra_tools=[
+                PHASOR_SPEC,
+                CIRCUIT_SPEC,
+                SIM_SPEC,
+                PLOTTER_SPEC,
+                SCHEMATIC_SPEC,
+                CONTROL_SPEC,
+                SIGNALS_SPEC,
+                LOGIC_SPEC,
+                POWERFLOW_SPEC,
+                SPICE_SPEC,
+                *make_web_tools(self.web),
+                make_literature_tool(self.literature),
+                *mcp_specs,
+            ],
+            context={"github": self.config.github_cfg},
         )
         self.quiz = QuizManager(self.profile, self.study)
         self.agent = Agent(
@@ -163,6 +206,8 @@ class Session:
             on_tool=self.events.fire_tool,
             on_tool_done=self.events.fire_tool_done,
             on_error=self.events.fire_error,
+            on_status=self.events.fire_status,
+            history_window=self.config.history_window,
         )
 
     # ------------------------------------------------------------- internals
@@ -239,6 +284,7 @@ class Session:
             self.memory,
             self.ledger,
             self.cache,
+            self.web_store,
             self.study,
             self.profile,
             *self.providers.values(),
@@ -247,6 +293,7 @@ class Session:
                 closeable.close()
             except Exception:  # pragma: no cover - best-effort teardown
                 pass
+        self.mcp.close()
 
     # ------------------------------------------------------------------ chat
 
@@ -294,9 +341,13 @@ class Session:
         force: bool = False,
         progress: Callable[[int, int], None] | None = None,
     ) -> dict:
-        """Ingest a PDF into the local study library.
+        """Ingest a PDF, text file, audio/video or image into the study library.
 
-        Returns the ingestion summary (`title`, `pages`, `chunks`, `skipped`).
+        Audio/video files are transcribed (M6c `transcribe` tool); images are
+        OCR'd (M6c `latex_ocr` tool). The resulting text is chunked, embedded
+        and stored like any document page, so transcripts feed the study RAG
+        pipeline. Returns the ingestion summary (`title`, `pages`, `chunks`,
+        `skipped`).
         """
         p = Path(path).expanduser()
         if not p.is_absolute():
@@ -320,6 +371,16 @@ class Session:
     def docs(self) -> list[dict]:
         """Ingested documents."""
         return self.study.docs()
+
+    def remove_document(self, doc_id: int) -> dict:
+        """Remove one document from the study library (index, chunks, vectors).
+
+        Raises `SessionError` if there is no indexed document with that id.
+        """
+        doc = self.study.remove_document(doc_id)
+        if doc is None:
+            raise SessionError(f"no indexed document with id {doc_id}")
+        return doc
 
     def study_stats(self) -> dict:
         """Library statistics (documents, chunks, vectors, lexical index)."""
@@ -389,6 +450,12 @@ class Session:
     def quiz_stats(self) -> dict:
         """Aggregate quiz statistics."""
         return self.profile.quiz_stats()
+
+    def quiz_export(
+        self, path: str, topic: str | None = None, deck_name: str = "Agentic AI"
+    ) -> dict:
+        """Export quiz items to an Anki .apkg package."""
+        return export_apkg(self.profile, path, deck_name=deck_name, topic=topic)
 
     # -------------------------------------------------------------- profile
 
@@ -462,6 +529,8 @@ class Session:
             "tools_count": len(self.registry.names()),
             "cache": cache_stats,
             "study": study,
+            "web": self.web.stats(),
+            "mcp": self.mcp.status(),
             "mode": self.mode,
             "session_hits": cache_stats["session_hits"],
             "session_lookups": cache_stats["session_hits"]
@@ -497,6 +566,17 @@ class Session:
                 }
             )
         return rows
+
+    def mcp_status(self) -> list[dict]:
+        """Per-MCP-server state (transport, connected, tools, error)."""
+        return self.mcp.status()
+
+    def mcp_refresh(self) -> list[str]:
+        """(Re)discover MCP servers and register their tools in the registry."""
+        specs = self.mcp.refresh()
+        for spec in specs:
+            self.registry.register(spec)
+        return [spec.name for spec in specs]
 
     def models_for(self, provider_name: str) -> list[str]:
         """Free models offered by a provider (live list where available)."""

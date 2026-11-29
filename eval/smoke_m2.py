@@ -122,6 +122,9 @@ class RecordingScheduler:
     def pick(self, required_caps=None):
         return self.providers[0] if self.providers else None
 
+    def can_dispatch(self, provider, estimated_tokens=0, now=None):
+        return True
+
     def report_success(self, provider, model, latency_ms, ttft_ms, rate_info, usage=None, now=None):
         self.successes.append(
             {"provider": provider.name, "model": model, "ttft": ttft_ms, "usage": usage}

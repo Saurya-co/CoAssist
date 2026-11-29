@@ -32,11 +32,13 @@ console = Console()
 HELP = """\
 [bold]/mode[/]            show study mode (general | solve | tutor | quiz | plan)
 [bold]/mode <name>[/]     switch mode — study modes ground answers in your PDFs
-[bold]/ingest <pdf>[/]    add a textbook PDF to the local study library (--force re-ingest)
+[bold]/ingest <file>[/]    add a PDF, text file, audio/video or image to the local study library
+                         (audio/video is transcribed, images are OCR'd; --force re-ingest)
 [bold]/docs[/]            list ingested documents
 [bold]/reindex[/]         re-embed all chunks (after changing embedding model)
 [bold]/quiz <topic>[/]    generate + run a quiz from your material (SM-2 spaced repetition)
 [bold]/quiz stats[/]      quiz statistics (items, attempts, accuracy, due)
+[bold]/quiz export <file>[/]  export quiz items to an Anki .apkg package (genanki)
 [bold]/plan <file>[/]     build a study schedule from a syllabus file
 [bold]/plan show|adapt[/] show the current plan / re-plan for weak topics
 [bold]/profile[/]         topic mastery, weak topics, progress
@@ -46,6 +48,7 @@ HELP = """\
 [bold]/model[/]           list free models for the active provider
 [bold]/model <id>[/]      switch model (free models only)
 [bold]/status[/]          quota ledger + cooldowns + cache + study state
+[bold]/mcp[/]             MCP servers: status (default) or /mcp refresh
 [bold]/clear[/]           reset conversation history (persisted)
 [bold]/help[/]            this help
 [bold]/exit[/]            quit (Ctrl+C also works)"""
@@ -118,7 +121,8 @@ class ChatApp:
             subtitle = "[yellow]no API keys configured — run /keys for onboarding[/]"
         console.print(
             Panel(
-                "[bold]Agentic AI[/] [dim]M4 — EE tools + study RAG/quiz/plan[/]\n" + subtitle,
+                "[bold]Agentic AI[/] [dim]M6a — web + literature + MCP integrations[/]\n"
+                + subtitle,
                 border_style="cyan",
             )
         )
@@ -188,7 +192,7 @@ class ChatApp:
 
     def ingest(self, arg: str) -> None:
         if not arg:
-            console.print("[yellow]usage: /ingest <path-to-pdf> [--force][/]")
+            console.print("[yellow]usage: /ingest <file> [--force][/]")
             return
         force = "--force" in arg
         path_text = arg.replace("--force", "").strip().strip('"').strip("'")
@@ -205,7 +209,7 @@ class ChatApp:
         if summary["skipped"]:
             console.print(
                 f"[yellow]Already ingested:[/] '{summary['title']}' "
-                f"({summary['chunks']} chunks). Use /ingest <path> --force to re-ingest."
+                f"({summary['chunks']} chunks). Use /ingest <file> --force to re-ingest."
             )
         else:
             console.print(
@@ -275,6 +279,25 @@ class ChatApp:
 
     def run_quiz(self, arg: str) -> None:
         arg = arg.strip()
+        if arg.lower().startswith("export "):
+            path = arg.split(" ", 1)[1].strip().strip('"').strip("'")
+            if not path:
+                console.print("[yellow]usage: /quiz export <file.apkg>[/]")
+                return
+            try:
+                result = self.session.quiz_export(path)
+            except SessionError as exc:
+                self._fail(str(exc))
+                return
+            if "error" in result:
+                self._fail(result["error"])
+                return
+            console.print(
+                f"[green]Exported[/] {result['notes']} note(s) to {result['file']} "
+                f"(deck '{result['deck']}')."
+            )
+            return
+
         if arg.lower() == "stats":
             stats = self.session.quiz_stats()
             console.print(
@@ -463,6 +486,61 @@ class ChatApp:
             f"{'sqlite-vec' if study['vec'] else 'brute force'}"
             f" · lexical: {'FTS5' if study['fts'] else 'off'}"
         )
+        web = snap.get("web") or {}
+        if web.get("backends"):
+            parts = [
+                f"{b['name']}:{'ok' if b['healthy'] else 'down'} "
+                f"({b['calls']}c/{b['errors']}e)"
+                for b in web["backends"]
+            ]
+            console.print(
+                f"web: {' · '.join(parts)} · cache {web['cache_entries']} entries"
+            )
+        mcp_rows = snap.get("mcp") or []
+        if mcp_rows:
+            console.print(
+                "mcp: "
+                + ", ".join(
+                    f"{r['server']}({'up' if r['connected'] else 'down'}:"
+                    f"{len(r['tools'])} tools)"
+                    for r in mcp_rows
+                )
+            )
+
+    def show_mcp(self, arg: str) -> None:
+        if arg == "refresh":
+            added = self.session.mcp_refresh()
+            console.print(
+                f"[green]MCP refresh done — {len(added)} tool(s) registered[/]"
+            )
+            for name in added:
+                console.print(f"  {name}")
+            return
+        rows = self.session.mcp_status()
+        if not rows:
+            console.print(
+                "[dim]No MCP servers configured — add mcp.servers to config.yaml[/]"
+            )
+            return
+        table = Table(title="MCP servers", border_style="cyan")
+        table.add_column("Server")
+        table.add_column("Transport")
+        table.add_column("State")
+        table.add_column("Tools")
+        table.add_column("Error")
+        for r in rows:
+            state = "[green]up[/]" if r["connected"] else "[yellow]down[/]"
+            table.add_row(
+                r["server"],
+                r["transport"],
+                state,
+                ", ".join(r["tools"]) if r["tools"] else "—",
+                r["error"] or "—",
+            )
+        console.print(table)
+        console.print(
+            "[dim]Usage: /mcp (status) · /mcp refresh (re-discover tools)[/]"
+        )
 
     def show_cost(self) -> None:
         snap = self.session.cost_snapshot()
@@ -595,6 +673,8 @@ class ChatApp:
                     self.show_profile()
                 elif command == "model":
                     self.show_models(arg or None)
+                elif command == "mcp":
+                    self.show_mcp(arg)
                 elif command == "clear":
                     self.session.clear_history()
                     console.print("[green]History cleared.[/]")

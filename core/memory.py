@@ -31,6 +31,7 @@ class Memory:
                 tool_calls TEXT,
                 tool_call_id TEXT,
                 name TEXT,
+                thought_signature TEXT,
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
             """
@@ -38,12 +39,29 @@ class Memory:
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session, id)"
         )
+        # Migrations for databases created before thought signatures existed.
+        for ddl in (
+            "ALTER TABLE messages ADD COLUMN thought_signature TEXT",
+            "ALTER TABLE messages ADD COLUMN call_signatures TEXT",
+        ):
+            try:
+                self._conn.execute(ddl)
+            except sqlite3.OperationalError:
+                pass
         self._conn.commit()
 
     def append(self, message: Message) -> None:
+        calls = message.tool_calls
+        # Gemini 3.x requires the thoughtSignature of a turn to be resent with
+        # its functionCall parts; if only the turn carries one, mirror it onto
+        # each unsigned call so the persisted turn stays replayable.
+        turn_sig = message.thought_signature or next(
+            (t.thought_signature for t in (calls or []) if t.thought_signature),
+            None,
+        )
         self._conn.execute(
-            "INSERT INTO messages(session, role, content, tool_calls, tool_call_id, name)"
-            " VALUES(?,?,?,?,?,?)",
+            "INSERT INTO messages(session, role, content, tool_calls, tool_call_id,"
+            " name, thought_signature, call_signatures) VALUES(?,?,?,?,?,?,?,?)",
             (
                 self.session,
                 message.role,
@@ -51,13 +69,23 @@ class Memory:
                 json.dumps(
                     [
                         {"id": t.id, "name": t.name, "arguments": t.arguments}
-                        for t in message.tool_calls
+                        for t in calls
                     ]
                 )
-                if message.tool_calls
+                if calls
                 else None,
                 message.tool_call_id,
                 message.name,
+                message.thought_signature,
+                json.dumps(
+                    [
+                        t.thought_signature
+                        or (turn_sig if message.role == "assistant" else None)
+                        for t in calls
+                    ]
+                )
+                if calls
+                else None,
             ),
         )
         self._conn.commit()
@@ -65,25 +93,45 @@ class Memory:
     def recent(self, limit: int = 16) -> list[Message]:
         """Last `limit` messages, wire-valid (incomplete tool turns dropped)."""
         rows = self._conn.execute(
-            "SELECT role, content, tool_calls, tool_call_id, name FROM messages"
+            "SELECT role, content, tool_calls, tool_call_id, name,"
+            " thought_signature, call_signatures FROM messages"
             " WHERE session=? ORDER BY id DESC LIMIT ?",
             (self.session, limit),
         ).fetchall()
-        messages = [
-            Message(
-                role=r[0],
-                content=r[1] or "",
-                tool_calls=[
-                    ToolCall(id=t["id"], name=t["name"], arguments=t["arguments"])
-                    for t in json.loads(r[2])
-                ]
-                if r[2]
-                else None,
-                tool_call_id=r[3],
-                name=r[4],
+
+        def builds(row) -> Message:
+            tool_calls = (
+                json.loads(row[2]) if row[2] else None
             )
-            for r in reversed(rows)
-        ]
+            signatures = json.loads(row[6]) if row[6] else None
+            if tool_calls is not None:
+                if signatures is None:
+                    signatures = [None] * len(tool_calls)
+                # Mirror a turn-level signature onto unsigned calls, exactly
+                # like the in-memory path, so a reload never 400s where the
+                # live session would have been fine.
+                turn = row[5] or next(
+                    (s for s in signatures if s), None
+                )
+                tool_calls = [
+                    ToolCall(
+                        id=t["id"],
+                        name=t["name"],
+                        arguments=t["arguments"],
+                        thought_signature=sig or (turn if row[0] == "assistant" else None),
+                    )
+                    for t, sig in zip(tool_calls, signatures)
+                ]
+            return Message(
+                role=row[0],
+                content=row[1] or "",
+                tool_calls=tool_calls,
+                tool_call_id=row[3],
+                name=row[4],
+                thought_signature=row[5],
+            )
+
+        messages = [builds(r) for r in reversed(rows)]
         return _sanitize(messages)
 
     def clear(self) -> None:

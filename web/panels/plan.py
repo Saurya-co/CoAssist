@@ -28,20 +28,14 @@ class PlanPanel:
         self._build()
 
     def _build(self) -> None:
-        header = PageHeader(
+        # Global refresh lives in the shell — no panel-level duplicate.
+        PageHeader(
             "Spaced practice",
             "Study plan",
             "Turn a syllabus into a realistic schedule with learning sessions and "
             "reviews at the right intervals. Adapt it whenever your mastery changes.",
             icon="event_note",
         )
-        with header.actions:
-            action_button(
-                "Refresh",
-                icon="refresh",
-                on_click=self.refresh,
-                variant="ghost",
-            )
 
         with ui.element("div").classes("metric-grid"):
             self.sessions_metric = MetricCard(

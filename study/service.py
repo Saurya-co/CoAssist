@@ -14,7 +14,7 @@ from core.config import StudyCfg
 from core.tools.registry import ToolSpec
 
 from .embeddings import build_embedder
-from .ingest import ingest_pdf
+from .ingest import ingest_document
 from .rag import RAGService, make_rag_tool
 from .store import StudyStore
 
@@ -73,7 +73,8 @@ class StudyService:
     # ------------------------------------------------------------- ingestion
 
     def ingest(self, path: Path, force: bool = False, progress=None) -> dict:
-        return ingest_pdf(
+        """Ingest a PDF or a text file (e.g. a transcript from the transcribe tool)."""
+        return ingest_document(
             Path(path),
             self.store,
             self.embedder,
@@ -89,6 +90,9 @@ class StudyService:
 
     def docs(self) -> list[dict]:
         return self.store.list_documents()
+
+    def remove_document(self, doc_id: int) -> dict | None:
+        return self.store.delete_document(doc_id)
 
     def stats(self) -> dict:
         return self.store.stats()

@@ -1,12 +1,19 @@
-"""Small, reusable visual primitives for the desktop workspace."""
+"""Reusable visual primitives — every panel builds from these.
+
+Controls that appear more than once in the product are *declared in*
+``web.actions`` and rendered by the shell; panels only own unique, primary
+actions (ingest, generate, build …).
+"""
 
 from __future__ import annotations
+
+from typing import Callable
 
 from nicegui import ui
 
 
 class PageHeader:
-    """Consistent page heading with a right-aligned action area."""
+    """Page heading.  ``actions`` is reserved for *panel-unique* primaries."""
 
     def __init__(
         self,
@@ -58,10 +65,10 @@ def action_button(
     text: str,
     *,
     icon: str | None = None,
-    on_click=None,
+    on_click: Callable | None = None,
     variant: str = "primary",
 ) -> ui.button:
-    """A consistently styled action button (primary | secondary | ghost | danger)."""
+    """Consistently styled action (primary | secondary | ghost | danger)."""
     button = ui.button(text, icon=icon, on_click=on_click, color=None)
     return button.classes(f"btn-{variant}").props("unelevated no-caps")
 
@@ -69,7 +76,7 @@ def action_button(
 def icon_button(
     icon: str,
     *,
-    on_click=None,
+    on_click: Callable | None = None,
     tooltip: str | None = None,
     variant: str = "ghost",
     aria_label: str | None = None,
@@ -95,12 +102,7 @@ def chip(text: str, *, icon: str | None = None, tone: str = "") -> ui.element:
     return element
 
 
-def empty_state(
-    *,
-    icon: str,
-    title: str,
-    copy: str,
-) -> ui.element:
+def empty_state(*, icon: str, title: str, copy: str) -> ui.element:
     element = ui.element("div").classes("empty-state")
     with element:
         with ui.element("div").classes("empty-icon"):
@@ -116,3 +118,15 @@ def section_heading(title: str, copy: str = "") -> None:
             ui.label(title).classes("section-title")
             if copy:
                 ui.label(copy).classes("section-copy")
+
+
+def info_row(icon: str, title: str, copy: str) -> None:
+    """Principle / explainer row used in accent cards."""
+    with ui.element("div").style(
+        "display:flex;align-items:flex-start;gap:10px"
+    ):
+        with ui.element("span").classes("suggestion-icon"):
+            ui.icon(icon)
+        with ui.element("div"):
+            ui.label(title).classes("suggestion-title")
+            ui.label(copy).classes("helper-text").style("margin-top:2px")

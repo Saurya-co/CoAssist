@@ -82,12 +82,17 @@ class MockProvider(Provider):
 class MockScheduler:
     def __init__(self, provider):
         self._p = provider
+        self.dispatched: list[int] = []
 
     def candidates(self, required_caps=None):
         return [self._p]
 
     def pick(self, required_caps=None):
         return self._p
+
+    def can_dispatch(self, provider, estimated_tokens=0, now=None):
+        self.dispatched.append(estimated_tokens)
+        return True
 
     def report_success(self, *args, **kwargs):
         pass

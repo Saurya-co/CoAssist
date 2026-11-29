@@ -105,3 +105,56 @@ Every milestone ends **runnable**. No milestone depends on paid services.
 - [x] ~40-task benchmark suite (general + EE) — `eval/bench_m5.py` (90 tasks), accuracy / tokens / latency per run; report at `eval/bench_m5_report.md`
 - [x] Regression gate — `eval/regression_gate.py` compares a benchmark run to a stored baseline (`eval/bench_baseline.json`); fails on accuracy loss or >= 2x latency regression; `--accept` resets the baseline
 - [x] MIT license added; first public release polish still open
+
+## M6 — Integrations (draft, not started)
+
+> Full research with verified free tiers: [INTEGRATIONS.md](INTEGRATIONS.md).
+> Scope is a **draft** — locks via DECISIONS.md before work starts. Every item follows
+> the standing rules: `ToolSpec` registry / config-block adapters, keys via `.env` only,
+> free-tier limits in `config.yaml`, ledger-tracked, offline smoke tests in `eval/`.
+
+### M6a — Web + knowledge
+
+- [x] `web_search` + `web_fetch` tools — backend chain in `config.yaml → web.backends`
+      (ddgs → SearXNG → Brave/Tavily), keyless first, keyed free tiers optional
+      (`BRAVE_SEARCH_API_KEY` $5 free/mo; `TAVILY_API_KEY` 1,000 credits/mo, keyless mode),
+      page fetch via ddgs `extract()` / `r.jina.ai`, results cached in SQLite
+- [x] `literature_search` tool — Wikipedia API, arXiv, OpenAlex, Semantic Scholar,
+      Crossref (all no-key free) for the study companion
+- [x] MCP client skeleton (`mcp` Python SDK) — server tools imported into the
+      `ToolRegistry` via `mcp.servers:` config; filesystem + sqlite reference servers
+      work through the same client
+- [x] Smoke tests (`eval/smoke_m6.py`, 46 checks, offline) + benchmark tasks
+      (`eval/bench_m5.py` m6 category, 6 tasks)
+
+### M6b — Dev workflow
+
+- [x] `git_tool` — sandboxed local git in workspace (status/diff/log/branch/add/commit)
+- [x] `github_tool` — REST API with `GITHUB_TOKEN`: repo/code search, issues, PRs
+- [x] MCP client full (git/github/fetch reference servers)
+- [x] PROVIDERS.md correction: **GitHub Models retired 2026-07-30** — drop from planned
+      adapters
+- [x] Smoke tests
+
+### M6c — Local AI (offline anchor)
+
+- [x] Ollama provider adapter — OpenAI-compat at `127.0.0.1:11434/v1`, config block,
+      new `local` capability tier in the scheduler (offline fallback when no keys work)
+- [x] `transcribe` tool — faster-whisper (CPU int8, PyAV-bundled ffmpeg, SAC-safe);
+      transcripts feed the study RAG pipeline; `/ingest` also accepts
+      audio/video (transcribed) and images (OCR'd via `latex_ocr`)
+- [x] `latex_ocr` tool — pix2tex image→LaTeX→SymPy; scanned-PDF OCR in `study/ingest.py`
+- [x] Smoke tests (offline where possible)
+
+### M6d — EE depth
+
+- [x] `schematic` tool — schemdraw: circuit schematics (SVG/PNG) from netlist
+      descriptions, rendered like `plotter` output
+- [x] `control_tool` — python-control: tf/ss, Bode/Nyquist/root-locus, margins, LQR
+- [x] `signals_tool` — scipy DSP: FFT, FIR/IIR, sampling
+- [x] `logic_tool` — sympy: truth tables, K-maps, Boolean simplification
+- [x] `powerflow_tool` (optional dep) — pandapower load flow
+- [x] `/quiz export` — genanki: SM-2 items from `study.db` → Anki `.apkg`
+- [x] `spice_tool` (optional, availability-gated) — PySpice/ngspice AC sweep, `.cir`
+      netlists; skipped where the native binary is unavailable (DECISIONS #011)
+- [x] Smoke tests

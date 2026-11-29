@@ -173,8 +173,9 @@ Quasar/Tailwind widgets, same code runs as native window or browser tab).
 
 **Decision:**
 - **NiceGUI 4** inside a **pywebview** window: one Python codebase, ui.run(native=True),
-  and AGENTIC_WEB_BROWSER=1 to fall back to a browser tab.
-- All application logic moves to a new UI-agnostic package **pp/** (pp/session.py).
+  with automatic fallback to a browser tab when the native stack cannot start, and
+  AGENTIC_WEB_BROWSER=1 to force the browser tab.
+- All application logic moves to a new UI-agnostic package **app/** (app/session.py).
   Rules: no printing, no UI imports. cli/main.py is now a thin
 ich renderer and
   web/ is the second renderer over the same Session.
@@ -191,6 +192,179 @@ ich renderer and
   not a regression.
 - Local-only invariant preserved: the server binds 127.0.0.1, no remote access, no
   auth surface, all state in data/.
-- Charts are served from workspace/plots/ through pp.add_media_files; nothing is
+- Charts are served from workspace/plots/ through app.add_media_files; nothing is
   copied into the package.
+**Status:** accepted.
+
+## 014 — Input-token budgeting + signature fidelity (2026-11-29)
+
+Free-tier providers cap *input* per request and per minute, and Gemini 3.x
+requires a turn's thought signature to be resent. Both were being lost.
+
+**Problem:**
+- Groq returned `413 Request too large (Requested 11768, Limit 7000)`: the agent
+  replayed the whole unbounded session history plus ~1100 tokens of tool
+  schemas, and `doc_tool`/`file_tool` call arguments (a whole document, up to
+  200k chars) were stored verbatim in history and re-sent on every later step.
+- Groq returned `429 ITPM 7000`: the ledger counted RPM and daily requests but
+  never input tokens, even though `x-ratelimit-remaining-tokens` was parsed.
+- Gemini returned `400 Function call is missing a thought_signature`: signatures
+  were dropped by the SQLite memory layer, so any turn lost its signature across
+  a restart or windowed reload.
+
+**Decision:**
+- `core/budget.py` estimates size as chars/4 and trims the *oldest whole turn*
+  (assistant `tool_calls` + its `tool` responses stay atomic) until the request
+  fits `ProviderConfig.max_input_tokens`; the system prompt is never droppable.
+  On a live 413 the agent halves the budget and retries the SAME provider
+  instead of failing over — a 413 is our fault, so it never cools the provider.
+- Oversized tool-call arguments are executed in full but stored truncated
+  (`shrink_call`): the file is already on disk and the model can read it back.
+- `QuotaLedger` gains a rolling input-token minute window plus the header-derived
+  `remaining_tokens`; `Scheduler.can_dispatch` refuses a request that would not
+  fit before it is ever sent.
+- Gemini signatures are captured from *every* part (they may sit on a
+  `thought: true` sibling part), backfilled onto unsigned calls, persisted in
+  `messages.thought_signature` / `call_signatures`, and mirrored on reload. If a
+  signature is still missing, the adapter rebuilds the request once without the
+  unsigned calls rather than surfacing the 400.
+- The UI ceiling is `app.ui_timeout` (600s), not the per-request 120s: a
+  failover can spend one timeout per provider. A timed-out turn keeps running on
+  the worker thread, so `SessionHost` refuses to queue a second one behind it.
+
+**Consequences:**
+- Groq conversations drop older context sooner than other providers; that is
+  the price of staying under a 7000-token ceiling and is reported to the user as
+  a status note.
+- Estimation is deliberately conservative (chars/4), so we trim slightly early
+  rather than rediscover the limit through a 413.
+- Interim provider trouble is a `status` note, not an `error`: only an
+  all-providers-failed turn is raised to the UI as a failure.
+**Status:** accepted.
+
+## 015 — M6b dev workflow: workspace git sandbox + GitHub REST + MCP reference servers (2026-11-29)
+
+**Context:** M6b adds dev-tool integrations on top of M6a's MCP client skeleton.
+**Decision:**
+- `git_tool` (core/tools/git_tool.py): local `git` subprocess in the workspace
+  sandbox — fixed subcommand allow-list (status/diff/log/branch/add/commit/init,
+  no push/pull/fetch/remote), path containment via `files_tool._safe_path`,
+  whitelist environment with `GIT_TERMINAL_PROMPT=0`, hard timeout, output
+  truncation; local author fallback (`Agentic AI / agentic@localhost`) when the
+  repo has no user.name/user.email.
+- `github_tool` (core/tools/github_tool.py): read-only GitHub REST API
+  (repo/code/issue search, issues, PRs, file contents) behind `GITHUB_TOKEN`
+  from `.env` only; unauthenticated public reads degrade to 60 req/hr; rate-limit
+  headers surfaced in every result; limits in `config.yaml → github:`.
+- MCP client full: `mcp.servers:` entries for the git, github and fetch
+  reference servers reuse M6a's stdio/HTTP client; broken servers degrade to
+  ERROR strings and never block the agent loop.
+- PROVIDERS.md: GitHub Models retired 2026-07-30, removed from planned adapters;
+  Mistral / Cerebras / SambaNova blocks retained.
+**Status:** accepted.
+
+## 016 — Web access: keyless-first backend chain + SQLite cache (2026-11-29)
+
+**Context:** The agent had no web access at all (M1–M5 tools are offline-only), yet
+a general assistant needs current information and the study companion needs sources
+beyond ingested PDFs.
+**Decision:**
+- `core/web.py`: `web_search` + `web_fetch` tools with a keyless-first backend chain
+  (`ddgs` → SearXNG → Brave → Tavily), tried in `config.yaml → web.backends` order.
+  Keyed backends activate automatically when their env key is present; keyless
+  backends (ddgs, SearXNG) always run. Unavailable/429/5xx backends cool down for
+  60 s and the chain falls through, so a flaky backend never hard-fails a turn.
+- `core/web.py` `WebStore`: SQLite (`data/web.db`) TTL cache for search results and
+  fetched pages, plus per-backend call/error/down counters surfaced in `/status`.
+- `web_fetch` extraction: ddgs `extract()` → `r.jina.ai` reader → direct HTTP with
+  stdlib HTML→text stripping; size-capped, http(s) only.
+- All backends are behind the same patterns as the rest of the code: `ToolSpec`
+  registry, config-driven limits, keys via `.env` only, nothing logged.
+**Status:** accepted.
+
+## 017 — Literature search: no-key scholarly APIs (2026-11-29)
+
+**Context:** Study answers should be grounded not only in ingested PDFs but in
+published literature, without spending API quota or requiring signups.
+**Decision:**
+- `core/literature.py`: `literature_search` tool over Wikipedia (MediaWiki API),
+  arXiv, OpenAlex, Semantic Scholar and Crossref — all free without an API key,
+  with `contact_email` (`web.contact_email`) for the polite pools. `source=auto`
+  queries OpenAlex → arXiv → Wikipedia and merges/deduplicates by DOI or title.
+- URL builders and parse functions are pure over parsed JSON/XML so every source
+  is unit-testable offline; HTTP uses an injectable `httpx` transport (`MockTransport`
+  in smoke tests); results cached in `web.db` kind `lit`.
+**Status:** accepted.
+
+## 018 — Local AI: Ollama as the tier-3 `local` fallback, optional OCR/transcribe tools (2026-11-29)
+
+**Context:** M6c is the offline anchor: a local LLM that works with no API key,
+plus tools that turn media into study-usable text. Both heavy deps
+(faster-whisper, pix2tex) need network installs and model downloads, which
+conflicts with the "one-command setup, $0, local-first" invariants unless they
+degrade cleanly.
+**Decision:**
+- **Ollama adapter** (`core/providers/ollama.py`): OpenAI-compatible at
+  `127.0.0.1:11434/v1`, no API key. `configured()` probes `/api/tags` with a 2s
+  timeout, so an absent server is simply not a candidate (no hang). The
+  `:free`-model guard does not apply — local inference is free by definition.
+- **`local` tier = tier 3** in `config.yaml → providers.ollama.tier`. Tier is
+  the scheduler's last ranking key, so local is tried only after the remote
+  free providers: it is the fallback when no key works, never the preference.
+  `scheduler.order` stays remote-first; Ollama is appended automatically.
+- **`transcribe` tool** (`core/tools/transcribe_tool.py`): faster-whisper on CPU
+  (int8) over a workspace-scoped media file, ffmpeg-converted to 16 kHz mono
+  WAV; the full transcript is written to `workspace/transcripts/<name>.txt` so
+  it can feed the study RAG pipeline, and the tool returns a summary plus the
+  head of the text (the registry's 4000-char cap applies to the reply only).
+- **`latex_ocr` tool** (`core/tools/latex_ocr.py`): pix2tex image → LaTeX with
+  a best-effort SymPy parse of the result.
+- **Scanned PDFs** (`study/ingest.py`): pages below `min_chars_per_page` are
+  rendered at 150 dpi and OCR'd via `latex_ocr`; OCR text is appended with a
+  `[OCR page N]` marker. If OCR is unavailable or yields nothing, the document
+  is still rejected with the usual "scanned PDF" error — `extract_pdf` keeps its
+  3-tuple return so existing callers are unaffected.
+- **Optional deps, never fatal**: faster-whisper, ffmpeg, PIL and pix2tex are
+  NOT hard dependencies of `pyproject.toml`. The tools import them lazily and
+  return actionable ERROR strings when they are missing; smoke tests stub them
+  so the suite stays offline and deterministic.
+- **`study/ingest` dispatch**: `study.ingest` accepts PDFs, `.txt`/`.md` text,
+  audio/video (transcribed via `transcribe`) and images (OCR'd via
+  `latex_ocr`); the resulting text is chunked and embedded exactly like a
+  document page, so multimedia genuinely feeds the study RAG pipeline.
+**Consequences:**
+- The agent keeps working with zero API keys as long as Ollama runs — the
+  `$0`-forever story is now literal, not aspirational.
+- OCR of scanned PDFs is formula-focused (pix2tex), so text pages OCR only
+  partially; that is stated in the tool description and the ingest error hint.
+**Status:** accepted.
+
+## 019 — EE depth: optional-tool depth tools for the study companion (2026-11-29)
+
+**Context:** M6d adds EE-specialist tooling: schematics, control, DSP, logic,
+power flow, SPICE, and quiz export. These are *optional* third-party stacks
+(schemdraw, python-control, scipy, pandapower, PySpice/ngspice, genanki) that
+break the "one-command setup" invariant if hard dependencies — matching the
+project's existing handling of faster-whisper/pix2tex in M6c.
+**Decision:**
+- `ee/tools.py` gains `SCHEMATIC_SPEC`, `CONTROL_SPEC`, `SIGNALS_SPEC`,
+  `LOGIC_SPEC`, `POWERFLOW_SPEC`, `SPICE_SPEC`; `ee/__init__.py` re-exports them
+  and `app/session.py` registers them as extra tools alongside M4's phasor/
+  circuit/sim/plotter specs.
+- Each optional-stack tool imports its heavy dependency lazily and returns a
+  readable ERROR (never a crash) when it is missing — `configured`-equivalent
+  graceful degradation.
+- `spice_tool` (PySpice/ngspice AC sweep) stays availability-gated per DECISIONS
+  #011: it checks for the `ngspice` binary on PATH and reports an error when
+  absent; `.cir` netlists are supported through PySpice's Python API.
+- `/quiz export` (`study/quiz.export_apkg`) writes SM-2 quiz items from
+  `study.db` to an Anki `.apkg` via genanki (optional dep).
+- All depth-tool numeric results are computed (never estimated), consistent
+  with DECISIONS #006 (verify, don't re-prompt).
+**Consequences:**
+- M6d tooling is additive: the system is fully runnable without installing any
+  of the optional stacks; each tool's error message tells the user exactly what
+  to `pip install`.
+- New third-party stacks remain opt-in and never enter `pyproject.toml`
+  dependencies unless they are truly universal (sympy/scipy already are).
 **Status:** accepted.

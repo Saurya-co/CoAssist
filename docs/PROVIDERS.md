@@ -4,15 +4,17 @@
 without notice; from M2 the scheduler also self-corrects from real 429 responses
 and rate-limit headers.
 
-## Active adapters (M3)
+## Active adapters (M3 + M6c)
 
 | Provider | Env key | Free signup | Role | Notes |
 |---|---|---|---|---|
 | **OpenRouter** ⭐ primary | `OPENROUTER_API_KEY` | https://openrouter.ai/keys | One key → many `:free` models | `:free`-only guard enforced in adapter; `/model` fetches the live free list (public endpoint, no key needed) |
 | **Groq** | `GROQ_API_KEY` | https://console.groq.com/keys | Ultra-fast Llama/Qwen | OpenAI-compatible; model names drift — edit `config.yaml` |
 | **Google AI Studio** | `GEMINI_API_KEY` | https://aistudio.google.com/apikey | Gemini Flash workhorse, long context | Native REST streaming (`streamGenerateContent`, SSE) |
+| **Ollama** (M6c, local) | — (none) | https://ollama.com | Offline fallback LLM | OpenAI-compatible at `127.0.0.1:11434/v1`; **tier 3 = local**, so it is tried only after the remote free providers — the anchor when no API key works. No key, no quota, no cost. Absent server → `configured()` is False, never a hang. |
 
-The system runs with **even one key**. Current setup: OpenRouter only.
+The system runs with **even one key** — or with none at all, if Ollama is
+running locally. Current setup: OpenRouter only.
 
 ## Local embeddings (M3, no key, free forever)
 
@@ -32,8 +34,11 @@ vector spaces are refused rather than silently compared.
 | Mistral La Plateforme | `MISTRAL_API_KEY` | https://console.mistral.ai |
 | Cerebras | `CEREBRAS_API_KEY` | https://cloud.cerebras.ai |
 | SambaNova | `SAMBANOVA_API_KEY` | https://cloud.sambanova.ai |
-| GitHub Models | `GITHUB_TOKEN` | https://github.com/marketplace/models |
-| Local (optional) | — | llama.cpp / Ollama, free forever |
+
+⚠️ **GitHub Models retired 2026-07-30** — playground, catalog and inference API
+shut down (docs.github.com). Removed from planned adapters. `GITHUB_TOKEN` is
+now used by `github_tool` (M6b) instead; unauthenticated GitHub REST reads work
+at 60 req/hr, code search needs a token.
 
 ## Free-tier caveats
 

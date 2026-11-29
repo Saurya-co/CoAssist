@@ -80,11 +80,34 @@ class Scheduler:
                 quota.get("requests_per_day"),
                 now,
                 self.cfg.rpm_safety_margin,
+                tokens_per_minute=quota.get("tokens_per_minute"),
             )
             tier = pcfg.tier if pcfg else 2
             ready.append((score_latency, -health, tier, index, provider))
         ready.sort(key=lambda item: item[:4])
         return [item[4] for item in ready]
+
+    def can_dispatch(
+        self, provider: Provider, estimated_tokens: int = 0, now: float | None = None
+    ) -> bool:
+        """Would ONE request of `estimated_tokens` input tokens be allowed?
+
+        Called after the agent has trimmed the request for this specific
+        provider, so the input-token window is judged against what we will
+        actually send rather than the untrimmed history. Providers that would
+        return 429 on input throughput are skipped instead of burned.
+        """
+        pcfg = self._pcfg(provider.name)
+        quota = pcfg.quota if pcfg else {}
+        return self.ledger.has_quota(
+            provider.name,
+            quota.get("requests_per_minute"),
+            quota.get("requests_per_day"),
+            now if now is not None else time.time(),
+            self.cfg.rpm_safety_margin,
+            tokens_per_minute=quota.get("tokens_per_minute"),
+            estimated_tokens=estimated_tokens,
+        )
 
     def pick(self, required_caps: set[str] | None = None) -> Provider | None:
         candidates = self.candidates(required_caps)

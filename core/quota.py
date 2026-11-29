@@ -14,7 +14,13 @@ import sqlite3
 import time
 from pathlib import Path
 
-from .providers.base import AuthError, ProviderError, RateLimitError, RateInfo
+from .providers.base import (
+    AuthError,
+    ProviderError,
+    RateLimitError,
+    RateInfo,
+    RequestTooLargeError,
+)
 
 DAY = 86400.0
 MINUTE = 60.0
@@ -103,6 +109,8 @@ class QuotaLedger:
             if isinstance(exc, RateLimitError)
             else "auth"
             if isinstance(exc, AuthError)
+            else "413"
+            if isinstance(exc, RequestTooLargeError)
             else "error"
         )
         self.record(provider, model, status, now=now)
@@ -115,6 +123,11 @@ class QuotaLedger:
         now = now if now is not None else time.time()
         reset_at = None
         if info.remaining_requests == 0:
+            reset_at = now + (info.retry_after or MINUTE)
+        elif info.remaining_tokens == 0:
+            # Input-token window is the one that actually bites (Groq's
+            # 7000 ITPM) — when the header says zero, stop trying for a
+            # minute rather than rediscovering it through 429s.
             reset_at = now + (info.retry_after or MINUTE)
         self._conn.execute(
             """
@@ -174,6 +187,29 @@ class QuotaLedger:
             return None
         return sum(r[0] for r in rows) / len(rows)
 
+    def tokens_in_minute(self, provider: str, now: float | None = None) -> int:
+        """Input tokens we have already sent in the last rolling minute."""
+        now = now if now is not None else time.time()
+        row = self._conn.execute(
+            "SELECT COALESCE(SUM(prompt_tokens),0) FROM request_log"
+            " WHERE provider=? AND status='ok' AND ts>?",
+            (provider, now - MINUTE),
+        ).fetchone()
+        return int(row[0])
+
+    def rate_tokens_remaining(self, provider: str, now: float | None = None) -> int | None:
+        """Provider-reported input tokens left in the current window."""
+        now = now if now is not None else time.time()
+        row = self._conn.execute(
+            "SELECT remaining_tokens, reset_at FROM rate_state WHERE provider=?",
+            (provider,),
+        ).fetchone()
+        if row is None or row[0] is None:
+            return None
+        if row[0] <= 0 and row[1] is not None and now >= row[1]:
+            return None  # window presumed reset — attempt again
+        return int(row[0])
+
     def rate_remaining(self, provider: str, now: float | None = None) -> int | None:
         """Provider-reported remaining requests; None if unknown/stale-expired."""
         now = now if now is not None else time.time()
@@ -210,8 +246,9 @@ class QuotaLedger:
         daily_limit: int | None,
         now: float | None = None,
         margin: float = 0.9,
+        tokens_per_minute: int | None = None,
     ) -> float:
-        """Fraction of quota left in [0, 1]: min(RPM, daily, provider-reported)."""
+        """Fraction of quota left in [0, 1]: min(RPM, daily, TIPM, headers)."""
         now = now if now is not None else time.time()
         health = 1.0
         if rpm_limit:
@@ -220,6 +257,11 @@ class QuotaLedger:
         if daily_limit:
             used = self.daily(provider, now)
             health = min(health, max(0.0, 1.0 - used / max(1.0, daily_limit)))
+        if tokens_per_minute:
+            used = self.tokens_in_minute(provider, now)
+            health = min(
+                health, max(0.0, 1.0 - used / max(1.0, tokens_per_minute * margin))
+            )
         fraction = self.rate_fraction(provider, now)
         if fraction is not None:
             health = min(health, fraction)
@@ -232,14 +274,33 @@ class QuotaLedger:
         daily_limit: int | None,
         now: float | None = None,
         margin: float = 0.9,
+        tokens_per_minute: int | None = None,
+        estimated_tokens: int = 0,
     ) -> bool:
+        """Would a request of `estimated_tokens` input tokens still fit?
+
+        The input-token check is the one that catches Groq's ITPM ceiling
+        *before* dispatch: a large tool-carrying turn that would 429 gets held
+        back (or never selected) instead of burning the provider's window.
+        """
         now = now if now is not None else time.time()
         if rpm_limit and self.rpm(provider, now) >= rpm_limit * margin:
             return False
         if daily_limit and self.daily(provider, now) >= daily_limit:
             return False
+        if tokens_per_minute and estimated_tokens > 0:
+            if self.tokens_in_minute(provider, now) + estimated_tokens > (
+                tokens_per_minute * margin
+            ):
+                return False
         remaining = self.rate_remaining(provider, now)
         if remaining is not None and remaining <= 0:
+            return False
+        token_remaining = self.rate_tokens_remaining(provider, now)
+        if token_remaining is not None and estimated_tokens > 0:
+            if estimated_tokens > token_remaining:
+                return False
+        elif token_remaining is not None and token_remaining <= 0:
             return False
         return True
 
@@ -274,6 +335,10 @@ class QuotaLedger:
         self, provider: str, exc: Exception, cfg, now: float | None = None
     ) -> None:
         """Map an error to a cooldown (self-correction from real responses)."""
+        if isinstance(exc, RequestTooLargeError):
+            # Our request was too big, not the provider's fault — cooling it
+            # down would take a healthy provider out of rotation for everyone.
+            return
         if isinstance(exc, RateLimitError):
             seconds = exc.retry_after or cfg.cooldown_429
         elif isinstance(exc, AuthError):

@@ -14,10 +14,17 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
+from pathlib import Path
 
 from .profile import QuizItem, StudentProfile
 
-__all__ = ["QuizManager", "parse_quiz_json", "ground_item", "QUIZ_JSON_SCHEMA"]
+__all__ = [
+    "QuizManager",
+    "parse_quiz_json",
+    "ground_item",
+    "QUIZ_JSON_SCHEMA",
+    "export_apkg",
+]
 
 QUIZ_JSON_SCHEMA = """[
   {
@@ -181,3 +188,77 @@ class QuizManager:
         quality = self.quality_for(correct, response)
         updated = self.profile.record_quiz_attempt(item.id, correct, quality)
         return correct, reason, updated
+
+
+def export_apkg(
+    profile: StudentProfile,
+    output_path: str | Path,
+    deck_name: str = "Agentic AI",
+    topic: str | None = None,
+) -> dict:
+    """Export quiz items to an Anki .apkg package (genanki).
+
+    genanki is an optional dependency — returns an ERROR dict when it is
+    missing. Each note carries the question, answer, topic, citation and the
+    SM-2 scheduling (interval days + ease) so Anki can resume the review.
+    """
+    try:
+        import genanki  # type: ignore
+    except ImportError as exc:  # pragma: no cover - tested with a stub
+        return {
+            "error": (
+                "genanki is not installed — `pip install genanki` to use /quiz export"
+            ),
+            "detail": str(exc),
+        }
+
+    items = profile.quiz_items(topic=topic)
+    if not items:
+        return {"error": "no quiz items to export"}
+
+    model_id = 1_601_733_833
+    deck_id = 2_059_400_110
+    model = genanki.Model(
+        model_id,
+        "Agentic AI Quiz",
+        fields=[
+            {"name": "Question"},
+            {"name": "Answer"},
+            {"name": "Topic"},
+            {"name": "Citation"},
+            {"name": "Interval Days"},
+            {"name": "Ease"},
+        ],
+        templates=[
+            {
+                "name": "Card 1",
+                "qfmt": "{{Question}}",
+                "afmt": '{{FrontSide}}<hr id="answer">{{Answer}}<br>'
+                '<small>Topic: {{Topic}} · Citation: {{Citation}}</small>'
+                '<br><small>SM-2 interval: {{Interval Days}} days · ease: {{Ease}}</small>',
+            }
+        ],
+    )
+    deck = genanki.Deck(deck_id, deck_name)
+    for item in items:
+        note = genanki.Note(
+            model=model,
+            fields=[
+                item.question,
+                f"{item.answer} (option {item.answer_letter})"
+                + (f"\n\n{item.explanation}" if item.explanation else ""),
+                item.topic,
+                item.citation,
+                str(item.interval_days),
+                str(item.ease),
+            ],
+        )
+        deck.add_note(note)
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    genanki.Package(deck).write_to_file(str(out))
+    return {
+        "file": str(out),
+        "deck": deck_name,
+        "notes": len(items),
+    }

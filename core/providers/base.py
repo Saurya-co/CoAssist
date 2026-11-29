@@ -40,6 +40,10 @@ class Message:
     tool_calls: list[ToolCall] | None = None
     tool_call_id: str | None = None
     name: str | None = None  # tool name, for tool-role messages
+    # Gemini 3.x thought signature for this model turn. May sit on a text part
+    # while the functionCall part itself carries none; Gemini still requires it
+    # to be echoed when the turn is replayed, so we keep it message-level too.
+    thought_signature: str | None = None
 
 
 @dataclass
@@ -69,6 +73,19 @@ class RateLimitError(ProviderError):
     def __init__(self, message: str, retry_after: float | None = None):
         super().__init__(message)
         self.retry_after = retry_after
+
+
+class RequestTooLargeError(ProviderError):
+    """413 — the request itself exceeds the provider's per-request input cap.
+
+    Client-side problem, not the provider's fault: cooling the provider down
+    would wrongly take it out of rotation for everyone. The agent reacts by
+    retrying the same provider with a smaller budget instead of failing over.
+    """
+
+    def __init__(self, message: str, prompt_tokens: int | None = None):
+        super().__init__(message)
+        self.prompt_tokens = prompt_tokens
 
 
 @dataclass

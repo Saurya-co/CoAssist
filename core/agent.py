@@ -23,6 +23,13 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
+from .budget import (
+    estimate_tokens,
+    keep_last_messages,
+    message_tokens,
+    shrink_call,
+    trim_to_budget,
+)
 from .cache import Cache, exact_key
 from .memory import Memory
 from .providers.base import (
@@ -31,6 +38,7 @@ from .providers.base import (
     Provider,
     ProviderError,
     RateLimitError,
+    RequestTooLargeError,
     TextDelta,
     ToolCall,
     ToolCallsDone,
@@ -47,6 +55,10 @@ You have tools. Use them instead of guessing:
 - unit_check: unit conversion and dimensional verification. Use for EVERY numeric answer in physics/EE.
 - python_exec: sandboxed Python (no network) for computation. print() results.
 - file_tool: read/write/list files in the workspace.
+- git_tool: local git in the workspace (status/diff/log/branch/add/commit).
+- github_tool: read-only GitHub REST (repo/code search, issues, PRs, file contents).
+- transcribe: audio/video in the workspace → text (saved to workspace/transcripts/).
+- latex_ocr: image of math → LaTeX (+ SymPy check).
 - doc_tool: write documents (HTML) and export them as Word (.docx) or PDF.
 
 Rules:
@@ -88,6 +100,8 @@ class Agent:
         on_tool: Callable[[str, dict], None] | None = None,
         on_tool_done: Callable[[str, str], None] | None = None,
         on_error: Callable[[str], None] | None = None,
+        on_status: Callable[[str], None] | None = None,
+        history_window: int = 0,
     ):
         self.scheduler = scheduler
         self.tools = tools
@@ -99,8 +113,20 @@ class Agent:
         self.on_tool = on_tool
         self.on_tool_done = on_tool_done
         self.on_error = on_error
+        # Failover is normal operation on free tiers, not an error: interim
+        # trouble goes to status so the UI shows it as a note rather than
+        # telling the user their request failed when it is still being served.
+        self.on_status = on_status
+        self.history_window = history_window
 
     # ------------------------------------------------------------------ turns
+
+    @staticmethod
+    def _schema_tokens(tools: list[dict] | None) -> int:
+        """Tokens the tool declarations cost on every single request."""
+        if not tools:
+            return 0
+        return sum(estimate_tokens(str(schema)) for schema in tools)
 
     def _turn(
         self,
@@ -130,7 +156,8 @@ class Agent:
             ]
 
         tools = self.tools.schemas() if with_tools else None
-        wire = [Message("system", system_prompt), *history]
+        schema_tokens = self._schema_tokens(tools)
+        base = [Message("system", system_prompt), *history]
         last_error: Exception | None = None
         for provider in candidates:
             if force is not None and provider is force[0] and force[1]:
@@ -138,32 +165,79 @@ class Agent:
             else:
                 model = model_by_provider.get(provider.name)
             effective_model = model or provider.cfg.default_model  # type: ignore[attr-defined]
+
+            # Every provider has its own input ceiling; the request is trimmed
+            # against it before dispatch so we never provoke an HTTP 413.
+            cap = getattr(provider.cfg, "max_input_tokens", None) or 0
+            budget = cap - schema_tokens if cap else 0
+            shrink_attempts = 2
             text_parts: list[str] = []
             calls: list[ToolCall] = []
-            try:
-                for event in provider.stream_turn(wire, model=model, tools=tools):
-                    if isinstance(event, TextDelta):
-                        text_parts.append(event.text)
-                        if self.on_text:
-                            self.on_text(event.text)
-                    elif isinstance(event, ToolCallsDone):
-                        calls = event.calls
-                self.scheduler.report_success(
-                    provider,
-                    effective_model,
-                    provider.last_latency_ms,  # type: ignore[attr-defined]
-                    provider.last_ttft_ms,  # type: ignore[attr-defined]
-                    provider.last_rate_info,  # type: ignore[attr-defined]
-                    provider.last_usage,  # type: ignore[attr-defined]
-                )
-                return "".join(text_parts), calls, provider, effective_model
-            except (RateLimitError, AuthError, ProviderError) as exc:
-                self.scheduler.report_failure(provider, effective_model, exc)
-                last_error = exc
-                if text_parts:
-                    break  # retrying would duplicate streamed text in the UI
-                if self.on_error:
-                    self.on_error(f"{provider.name}: {exc}")
+            while True:
+                wire = trim_to_budget(base, budget)
+                if len(wire) < len(base) and self.on_status:
+                    self.on_status(
+                        f"{provider.name}: dropped older context to stay inside"
+                        f" the {cap}-token input limit"
+                    )
+                estimated = schema_tokens + sum(message_tokens(m) for m in wire)
+                # Optional admission control: a scheduler that predates
+                # input-token accounting simply does not gate on it.
+                gate = getattr(self.scheduler, "can_dispatch", None)
+                if gate is not None and not gate(provider, estimated):
+                    last_error = ProviderError(
+                        f"{provider.name}: input-token window exhausted"
+                    )
+                    if self.on_status:
+                        self.on_status(
+                            f"{provider.name}: input quota for this minute is used up"
+                            " — trying the next provider"
+                        )
+                    break
+                try:
+                    for event in provider.stream_turn(wire, model=model, tools=tools):
+                        if isinstance(event, TextDelta):
+                            text_parts.append(event.text)
+                            if self.on_text:
+                                self.on_text(event.text)
+                        elif isinstance(event, ToolCallsDone):
+                            calls = event.calls
+                    self.scheduler.report_success(
+                        provider,
+                        effective_model,
+                        provider.last_latency_ms,  # type: ignore[attr-defined]
+                        provider.last_ttft_ms,  # type: ignore[attr-defined]
+                        provider.last_rate_info,  # type: ignore[attr-defined]
+                        provider.last_usage,  # type: ignore[attr-defined]
+                    )
+                    return "".join(text_parts), calls, provider, effective_model
+                except RequestTooLargeError as exc:
+                    # Our request was oversized, not the provider's problem:
+                    # stay on it and retry smaller rather than failing over.
+                    self.scheduler.report_failure(provider, effective_model, exc)
+                    last_error = exc
+                    if budget and shrink_attempts > 0:
+                        budget //= 2
+                        shrink_attempts -= 1
+                        if self.on_status:
+                            self.on_status(
+                                f"{provider.name}: request rejected as too large —"
+                                " retrying with a smaller context"
+                            )
+                        continue
+                    break
+                except (RateLimitError, AuthError, ProviderError) as exc:
+                    self.scheduler.report_failure(provider, effective_model, exc)
+                    last_error = exc
+                    if self.on_status:
+                        self.on_status(
+                            f"{provider.name}: {exc} — trying the next provider"
+                        )
+                    break
+            if text_parts:
+                # Some text already reached the UI: a failover would append a
+                # second answer over the first one. Stop and report instead.
+                break
         raise last_error if last_error else ProviderError("all providers failed")
 
     # ------------------------------------------------------------------- tools
@@ -198,7 +272,19 @@ class Agent:
             )
 
             if calls:
-                assistant = Message("assistant", text, tool_calls=calls)
+                # Run the FULL arguments (doc_tool needs the whole document),
+                # but only store a truncated copy: replaying a 200k-char
+                # `content` argument on every later step is what blew past
+                # Groq's per-request input limit.
+                assistant = Message(
+                    "assistant",
+                    text,
+                    tool_calls=[shrink_call(c) for c in calls],
+                    thought_signature=next(
+                        (c.thought_signature for c in calls if c.thought_signature),
+                        None,
+                    ),
+                )
                 history.append(assistant)
                 self.memory.append(assistant)
                 for res in self._execute(calls):
@@ -270,7 +356,12 @@ class Agent:
         history.append(user_msg)
         self.memory.append(user_msg)
 
-        is_fresh = sum(1 for m in history if m.role == "user") == 1
+        # "Fresh" means an opening question, not merely a window that happens
+        # to contain one user message after history_window trimming.
+        user_msgs = sum(1 for m in history if m.role == "user")
+        is_fresh = user_msgs == 1 and not any(
+            m.role == "assistant" for m in history
+        )
         cache_key = exact_key(effective_prompt, history) if self.cache else None
 
         # 1) cache lookup — a hit costs zero API calls
@@ -331,4 +422,9 @@ class Agent:
             self.cache.exact_put(cache_key, result.text)
             if is_fresh and not result.tool_calls:
                 self.cache.semantic_put(user_text, result.text)
+
+        # 5) bound the live history to the same window a restart would load,
+        #    so a long session cannot grow its context without limit.
+        if self.history_window > 0:
+            history[:] = keep_last_messages(history, self.history_window)
         return result

@@ -10,12 +10,14 @@ Categories:
   general   — SymPy algebra/calculus, unit checking/conversion
   ee        — phasors, RC/RL/RLC sim, nodal/linear networks, plots
   study     — syllabus parsing + spacing, SM-2-adjacent reviews, chunking
+  m6        — web search/fetch chain + cache, literature search parsers + dedup
 """
 from __future__ import annotations
 
 import json
 import shutil
 import sys
+import tempfile
 import time
 from datetime import date, timedelta
 from pathlib import Path
@@ -24,7 +26,10 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from core.tools import unit_tool, sympy_tool
+from core.literature import LiteratureService, LitHit
+from core.web import WebCfg, WebStore, WebService, WebHit, SearchBackend, format_search_results
 from ee import phasor, sim
+from httpx import MockTransport, Response
 from ee.circuits import rc_step_response, rc_charge_time, nodal_solve, thevenin_equivalent, superposition
 from study import planner, chunking
 from ee.plotter import plot_waveform
@@ -339,12 +344,137 @@ EXPECTED_STUDY = {
     's7_chunk_drop_repeated_header': lambda t: check('s7', all('Daily Header' not in c for c in t) and len(t) >= 3, str(t)),
 }
 # ---------------------------------------------------------------------------
+# M6 INTEGRATIONS (deterministic, offline)
+# ---------------------------------------------------------------------------
+
+
+def _no_net(request):
+    raise RuntimeError("no network in bench m6")
+
+
+def _canned(tables):
+    def handler(request):
+        url = str(request.url)
+        for prefix, (body, ct) in tables.items():
+            if url.startswith(prefix):
+                return Response(200, content=body, headers={"content-type": ct})
+        return Response(404, text="not found")
+
+    return MockTransport(handler)
+
+
+def _dedup_count(hits):
+    seen, n = set(), 0
+    for h in hits:
+        key = (h.doi or "").lower() or h.title.lower()
+        if key not in seen:
+            seen.add(key)
+            n += 1
+    return n
+
+
+WIKI = json.dumps(
+    {"query": {"pages": {"1": {"title": "Thevenin theorem",
+                              "fullurl": "https://en.wikipedia.org/wiki/Thevenin_theorem",
+                              "extract": "Thevenin theorem simplifies a linear network."}}}}
+).encode()
+CROSSREF = b'{"message":{"items":[{"title":["Crossref paper"],"DOI":"10.9101/c1","URL":"https://doi.org/10.9101/c1","published":{"date-parts":[[2021]]},"author":[{"given":"Ann","family":"Lee"}],"abstract":"A crossref abstract."}]}}'
+
+
+@task('m6_web_search_chain', 'm6')
+def m6_web_search_chain():
+    class Fail(SearchBackend):
+        name = "fail"
+
+        def search(self, query, max_results, freshness):
+            raise RuntimeError("boom")
+
+    class Ok(SearchBackend):
+        name = "ok"
+
+        def search(self, query, max_results, freshness):
+            return [WebHit("Result one", "https://example.com/one", "snippet one")]
+
+    tmp = Path(tempfile.mkdtemp(prefix="bench_m6_"))
+    try:
+        store = WebStore(tmp / "web.db")
+        svc = WebService(WebCfg(), store, backends=[Fail(), Ok()], transport=MockTransport(_no_net))
+        return svc.search("thevenin")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+@task('m6_web_fetch_direct', 'm6')
+def m6_web_fetch_direct():
+    tmp = Path(tempfile.mkdtemp(prefix="bench_m6_"))
+    try:
+        store = WebStore(tmp / "web.db")
+        tables = {"https://example.com/": (b"<html><body><p>Direct works</p></body></html>", "text/html")}
+        svc = WebService(WebCfg(), store, backends=[], transport=_canned(tables))
+        return svc.fetch("https://example.com/")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+@task('m6_web_cache_ttl', 'm6')
+def m6_web_cache_ttl():
+    tmp = Path(tempfile.mkdtemp(prefix="bench_m6_"))
+    try:
+        store = WebStore(tmp / "web.db")
+        store.cache_put("fetch", "k", "v")
+        return store.cache_get("fetch", "k", 3600), store.cache_get("fetch", "k", 0)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+@task('m6_lit_crossref', 'm6')
+def m6_lit_crossref():
+    tmp = Path(tempfile.mkdtemp(prefix="bench_m6_"))
+    try:
+        store = WebStore(tmp / "web.db")
+        tables = {"https://api.crossref.org/works": (CROSSREF, "application/json")}
+        lit = LiteratureService(timeout=5, store=store, transport=_canned(tables))
+        return lit.search("paper", "crossref", 5)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+@task('m6_lit_dedup', 'm6')
+def m6_lit_dedup():
+    tmp = Path(tempfile.mkdtemp(prefix="bench_m6_"))
+    try:
+        store = WebStore(tmp / "web.db")
+        tables = {"https://en.wikipedia.org/w/api.php": (WIKI, "application/json")}
+        lit = LiteratureService(timeout=5, store=store, transport=_canned(tables))
+        h1, _ = lit.search("thevenin", "wikipedia", 5)
+        h2, _ = lit.search("thevenin", "wikipedia", 5)
+        return _dedup_count(h1 + h2)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+@task('m6_format_cap', 'm6')
+def m6_format_cap():
+    hits = [WebHit("T", "https://x", "s " * 5000) for _ in range(50)]
+    return format_search_results(hits, "ddgs")
+
+
+EXPECTED_M6 = {
+    'm6_web_search_chain': lambda t: check('m6_web_search_chain', t[1] == 'ok' and len(t[0]) == 1 and t[0][0].title == 'Result one', str(t)),
+    'm6_web_fetch_direct': lambda t: check('m6_web_fetch_direct', 'Direct works' in t and '<p>' not in t, t),
+    'm6_web_cache_ttl': lambda t: check('m6_web_cache_ttl', t == ('v', None), str(t)),
+    'm6_lit_crossref': lambda t: check('m6_lit_crossref', t[1] == 'crossref' and len(t[0]) == 1 and t[0][0].title == 'Crossref paper' and t[0][0].year == 2021, str(t)),
+    'm6_lit_dedup': lambda t: check('m6_lit_dedup', t == 1, str(t)),
+    'm6_format_cap': lambda t: check('m6_format_cap', len(t) <= 4000 and 'https://x' in t, str(t)),
+}
+# ---------------------------------------------------------------------------
 # RUNNER
 # ---------------------------------------------------------------------------
 EXPECTED = {}
 EXPECTED.update(EXPECTED_GENERAL)
 EXPECTED.update(EXPECTED_EE)
 EXPECTED.update(EXPECTED_STUDY)
+EXPECTED.update(EXPECTED_M6)
 
 
 def run_task(tid: str) -> None:
@@ -379,7 +509,7 @@ def write_report(path: Path) -> None:
     for name, status, detail in RESULTS:
         cat = TASKS[name][0] if name in TASKS else "?"
         by_cat.setdefault(cat, []).append((name, status, detail))
-    for cat in ("general", "ee", "study"):
+    for cat in ("general", "ee", "study", "m6"):
         lines.append(f"## {cat.title()}")
         for name, status, detail in by_cat.get(cat, []):
             mark = "✅" if status == "ok" else "❌"

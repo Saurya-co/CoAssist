@@ -1,7 +1,8 @@
-"""PDF ingestion: pymupdf text extraction -> chunks -> embeddings -> SQLite.
+"""PDF/text ingestion: pymupdf text extraction -> chunks -> embeddings -> SQLite.
 
 Usage:
     uv run python -m study.ingest path\\to\\book.pdf [more.pdf ...] [--force]
+    uv run python -m study.ingest path\\to\\transcript.txt   # M6c transcripts
     uv run python -m study.ingest --reindex        # after changing models
 """
 
@@ -17,6 +18,13 @@ from .chunking import chunk_pages, clean_title, embed_text
 from .embeddings import StudyError
 from .store import StudyStore
 
+TEXT_EXTENSIONS = {".txt", ".md", ".markdown"}
+AUDIO_VIDEO_EXTENSIONS = {
+    ".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".wma",
+    ".mp4", ".mov", ".mkv", ".webm",
+}
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff"}
+
 
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
@@ -26,8 +34,32 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _ocr_page(page) -> str:
+    """Best-effort OCR of one scanned page via latex_ocr (M6c, optional deps).
+
+    pix2tex is formula-focused, so results on text pages may be partial —
+    that is still better than an unreadable scanned PDF.
+    """
+    try:
+        pix = page.get_pixmap(dpi=150)
+    except Exception:
+        return ""
+    try:
+        from core.tools.latex_ocr import ocr_image_bytes
+    except ImportError:
+        return ""
+    try:
+        return ocr_image_bytes(pix.tobytes("png"))
+    except Exception:
+        return ""
+
+
 def extract_pdf(path: Path, min_chars_per_page: int = 40) -> tuple[list[str], str, int]:
-    """Return (page texts, title, page count). Raises StudyError if unusable."""
+    """Return (page texts, title, page count). Raises StudyError if unusable.
+
+    Scanned pages (below min_chars_per_page) are rendered and OCR'd best-effort
+    via latex_ocr (M6c); OCR'd text is appended to the page with a marker.
+    """
     try:
         import pymupdf
     except ImportError as exc:  # pragma: no cover
@@ -38,21 +70,34 @@ def extract_pdf(path: Path, min_chars_per_page: int = 40) -> tuple[list[str], st
     except Exception as exc:  # noqa: BLE001 - bad/corrupt/encrypted PDFs vary
         raise StudyError(f"cannot open PDF '{path.name}': {exc}") from exc
     try:
-        pages = [page.get_text("text") for page in doc]
+        raw_pages = [page.get_text("text") for page in doc]
         meta = doc.metadata or {}
         page_count = int(doc.page_count)
+        if not raw_pages:
+            raise StudyError(f"'{path.name}' has no pages")
+        avg_chars = sum(len(p.strip()) for p in raw_pages) / len(raw_pages)
+        pages = list(raw_pages)
+        ocr_pages = 0
+        if avg_chars < min_chars_per_page:
+            # Scanned PDF: render each page and OCR it best-effort via
+            # latex_ocr (M6c). Partial results are better than none; if OCR
+            # is unavailable or produces nothing, fail with a clear hint.
+            for index, page in enumerate(doc):
+                ocr = _ocr_page(page)
+                if ocr.strip():
+                    pages[index] = (
+                        raw_pages[index] + f"\n[OCR page {index + 1}]\n" + ocr
+                    )
+                    ocr_pages += 1
+            if ocr_pages == 0:
+                raise StudyError(
+                    f"'{path.name}' has almost no extractable text "
+                    f"({avg_chars:.0f} chars/page) — probably a scanned PDF. "
+                    "Install pix2tex + pillow for scanned-PDF OCR."
+                )
     finally:
         doc.close()
 
-    if not pages:
-        raise StudyError(f"'{path.name}' has no pages")
-    avg_chars = sum(len(p.strip()) for p in pages) / len(pages)
-    if avg_chars < min_chars_per_page:
-        raise StudyError(
-            f"'{path.name}' has almost no extractable text "
-            f"({avg_chars:.0f} chars/page) — probably a scanned PDF. "
-            "OCR is not supported in this milestone; use a text-based PDF."
-        )
     raw_title = str(meta.get("title") or "")
     title = clean_title(raw_title, path.stem)
     if title.strip().casefold() in {"untitled", "unknown", "document"}:
@@ -60,7 +105,48 @@ def extract_pdf(path: Path, min_chars_per_page: int = 40) -> tuple[list[str], st
     return pages, title, page_count
 
 
-def ingest_pdf(
+def extract_text_file(path: Path) -> tuple[list[str], str, int]:
+    """Return (page texts, title, page count) for a plain text/markdown file.
+
+    Form-feed characters act as page breaks, so a transcript can keep a rough
+    page structure; otherwise the whole file is one page.
+    """
+    text = path.read_text(encoding="utf-8", errors="replace")
+    pages = [p for p in text.split("\f")] if "\f" in text else [text]
+    if not any(p.strip() for p in pages):
+        raise StudyError(f"'{path.name}' is empty")
+    title = clean_title("", path.stem)
+    return pages, title, len(pages)
+
+
+def _extract_transcript(path: Path) -> tuple[list[str], str, int]:
+    """Transcribe audio/video (workspace-scoped, via M6c transcribe tool).
+
+    Returns (one-page text, title, page_count=1). The full transcript is also
+    persisted to workspace/transcripts/<stem>.txt by the tool.
+    """
+    from core.tools.transcribe_tool import _transcribe as transcribe_audio
+
+    text, language, n_segments = transcribe_audio(path, model="base", language=None)
+    title = clean_title("", path.stem)
+    marker = f"[Transcribed audio/video: {path.name} (model=base, language={language}, segments={n_segments})]"
+    return [f"{marker}\n{text}"], title, 1
+
+
+def _extract_image_text(path: Path) -> tuple[list[str], str, int]:
+    """OCR an image of math via pix2tex (M6c latex_ocr tool).
+
+    Returns (one-page LaTeX text, title, page_count=1).
+    """
+    from core.tools.latex_ocr import ocr_image_bytes
+
+    latex = ocr_image_bytes(path.read_bytes())
+    title = clean_title("", path.stem)
+    marker = f"[OCR image: {path.name}]"
+    return [f"{marker}\n{latex}"], title, 1
+
+
+def ingest_document(
     path: Path,
     store: StudyStore,
     embedder,
@@ -68,10 +154,19 @@ def ingest_pdf(
     force: bool = False,
     progress=None,
 ) -> dict:
-    """Ingest one PDF. Returns a summary dict (skipped=True for duplicates)."""
+    """Ingest one PDF, text, audio/video, or image file.
+
+    Audio/video files are transcribed (M6c `transcribe`); images are OCR'd
+    (M6c `latex_ocr`). Either way the resulting text is chunked, embedded and
+    stored exactly like a document page, so transcripts feed the study RAG
+    pipeline. Returns a summary dict (skipped=True for duplicates).
+    """
     path = Path(path)
-    if path.suffix.lower() != ".pdf":
-        raise StudyError(f"'{path.name}' is not a PDF")
+    suffix = path.suffix.lower()
+    if suffix not in {".pdf", *TEXT_EXTENSIONS, *AUDIO_VIDEO_EXTENSIONS, *IMAGE_EXTENSIONS}:
+        raise StudyError(
+            f"'{path.name}' is not a PDF, text, audio/video, or image file"
+        )
     if not path.is_file():
         raise StudyError(f"file not found: {path}")
 
@@ -86,7 +181,15 @@ def ingest_pdf(
             "chunks": existing["chunk_count"],
         }
 
-    pages, title, page_count = extract_pdf(path, cfg.min_chars_per_page)
+    if suffix == ".pdf":
+        pages, title, page_count = extract_pdf(path, cfg.min_chars_per_page)
+    elif suffix in TEXT_EXTENSIONS:
+        pages, title, page_count = extract_text_file(path)
+    elif suffix in AUDIO_VIDEO_EXTENSIONS:
+        pages, title, page_count = _extract_transcript(path)
+    else:
+        pages, title, page_count = _extract_image_text(path)
+    ocr_pages = sum(1 for p in pages if "[OCR page" in p)
     chunks = chunk_pages(pages, chunk_size=cfg.chunk_size, overlap=cfg.chunk_overlap)
     if not chunks:
         raise StudyError(f"no text chunks produced from '{path.name}'")
@@ -126,14 +229,23 @@ def ingest_pdf(
         "title": title,
         "pages": page_count,
         "chunks": len(chunks),
+        "ocr_pages": ocr_pages,
     }
+
+
+# Backwards-compatible alias (PDF-only name kept for existing callers).
+ingest_pdf = ingest_document
 
 
 def main(argv: list[str] | None = None) -> int:
     from core.config import load_config
 
-    parser = argparse.ArgumentParser(description="Ingest PDFs into the local study index")
-    parser.add_argument("pdfs", nargs="*", help="PDF file(s) to ingest")
+    parser = argparse.ArgumentParser(
+        description="Ingest PDFs (and .txt/.md transcripts) into the local study index"
+    )
+    parser.add_argument(
+        "pdfs", nargs="*", help="PDF or text file(s) to ingest"
+    )
     parser.add_argument("--force", action="store_true", help="re-ingest duplicates")
     parser.add_argument(
         "--reindex", action="store_true", help="re-embed all chunks with the current model"

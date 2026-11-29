@@ -88,7 +88,10 @@ def _write_pdf(path: Path, text: str) -> None:
     fig = plt.figure(figsize=(8.5, 11))
     lines = textwrap.wrap(text, width=100) if text else []
     for i, line in enumerate(lines[:200], start=1):
-        fig.text(0.05, 0.95 - i * 0.011, line, fontsize=10, family="monospace")
+        y = 0.95 - i * 0.011
+        if y < 0.02:
+            break
+        fig.text(0.05, y, line, fontsize=10, family="monospace")
     fig.savefig(path, dpi=100)
     plt.close(fig)
 
@@ -108,14 +111,14 @@ def _generate(args: dict) -> str:
 def _export_word(args: dict) -> str:
     path = _workspace_path(args)
     out = path.with_suffix(".docx")
-    _write_docx(out, _extract_text(_read_doc(path)))
+    _write_docx(out, _extract_text(_read_doc(path)).splitlines())
     return f"Exported {path.name} to Word: {out}"
 
 
 def _export_pdf(args: dict) -> str:
     path = _workspace_path(args)
     out = path.with_suffix(".pdf")
-    _write_pdf(out, _read_doc(path))
+    _write_pdf(out, _extract_text(_read_doc(path)))
     return f"Exported {path.name} to PDF: {out}"
 
 

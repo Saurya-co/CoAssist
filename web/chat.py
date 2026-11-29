@@ -10,13 +10,13 @@ from pathlib import Path
 from nicegui import ui
 
 from app.session import SessionError
+from web.actions import REGISTRY
 from web.bridge import Event, SessionHost, call_with_events
 from web.formatting import render_reply
 
 PNG_RE = re.compile(r"[^\s\"'<>|]+\.png", re.IGNORECASE)
 # Documents written by ``doc_tool`` (HTML source plus Word/PDF exports).
 DOC_RE = re.compile(r"[^\s\"'<>|]+\.(?:html?|docx|pdf)\b", re.IGNORECASE)
-# Short labels for the artifacts ``doc_tool`` can leave behind.
 DOC_LABELS = {
     "html": "Open HTML",
     "htm": "Open HTML",
@@ -117,13 +117,10 @@ class ChatPanel:
         self.empty = None
         self.suggestions_box = None
         self.empty_copy = None
-        self.mode_chip = None
-        self.mode_chip_text = None
-        self.mode_chip_icon = None
-        self.mode_strip = None
-        self.mode_buttons: dict[str, ui.element] = {}
-        self.context_chip = None
-        self.context_chip_text = None
+        self.mode_toggle = None
+        self.mode_label = None
+        self.mode_menu = None
+        self.library_label = None
         self.assistant_md = None
         self.assistant_bubble = None
         self._copy_text = {"value": ""}
@@ -160,26 +157,32 @@ class ChatPanel:
     def _build_toolbar(self) -> None:
         with ui.element("div").classes("chat-toolbar"):
             with ui.element("div").classes("chat-toolbar__left"):
-                ui.element("span").classes("status-dot")
-                ui.label("New conversation").classes("chat-title")
-                _local_chip = ui.element("span").classes("chip")
-                with _local_chip:
-                    ui.icon("lock")
-                    ui.label("Local only")
+                self.mode_toggle = ui.button(
+                    on_click=lambda _e: self.mode_menu.open(),
+                    color=None,
+                )
+                self.mode_toggle.classes("btn-ghost mode-toggle").props(
+                    "flat round no-caps aria-haspopup=menu data-mode-toggle=1"
+                )
+                self.mode_toggle.tooltip("Switch mode")
+                with self.mode_toggle:
+                    self.mode_label = ui.label(
+                        MODE_META[self.mode]["label"]
+                    ).classes("chat-title")
+                    ui.icon("keyboard_arrow_down").classes("q-ml-xs")
             with ui.element("div").classes("chat-toolbar__right"):
-                self.mode_strip = ui.element("div").classes("mode-strip")
-                self._render_mode_strip()
-                self.context_chip = ui.element("span").classes("chip chip--green")
-                with self.context_chip:
-                    ui.icon("database")
-                    self.context_chip_text = ui.label("No sources")
-                ui.button(
-                    icon="delete_outline",
+                # Clear is declared once in web.actions; rendered here from it.
+                clear_action = REGISTRY.get("util.clear_chat")
+                clear_btn = ui.button(
+                    icon=clear_action.icon if clear_action else "delete_outline",
                     on_click=self.clear,
                     color=None,
-                ).classes("btn-ghost topbar-icon").props(
-                    "flat round no-caps"
-                ).tooltip("Clear conversation")
+                )
+                clear_btn.classes("btn-ghost topbar-icon").props("flat round no-caps")
+                clear_btn.tooltip(clear_action.label if clear_action else "Clear")
+                if clear_action:
+                    clear_btn.props(f'aria-label="{clear_action.label}"')
+        self._build_mode_menu()
 
     def _build_composer(self) -> None:
         with ui.element("div").classes("composer-wrap"):
@@ -192,8 +195,8 @@ class ChatPanel:
                 with ui.element("div").classes("composer-footer"):
                     with ui.element("div").classes("composer-left"):
                         with ui.element("span").classes("composer-mode"):
-                            ui.icon(MODE_META[self.mode]["icon"])
-                            ui.label(MODE_META[self.mode]["label"])
+                            self.composer_mode_icon = ui.icon(MODE_META[self.mode]["icon"])
+                            self.composer_mode_label = ui.label(MODE_META[self.mode]["label"])
                         self.spinner = (
                             ui.spinner("dots", size="18px")
                             .classes("text-cyan-400")
@@ -209,6 +212,7 @@ class ChatPanel:
                             .props("unelevated round no-caps")
                             .tooltip("Send message")
                         )
+                        self.send_btn.props('aria-label="Send message"')
             self.hint = ui.label("").classes("composer-status")
             self._set_composer_mode()
 
@@ -218,8 +222,7 @@ class ChatPanel:
         with self.messages:
             self.empty = ui.element("div").classes("chat-empty")
             with self.empty:
-                _empty_chip = ui.element("span").classes("chip chip--green")
-                with _empty_chip:
+                with ui.element("span").classes("chip chip--green"):
                     ui.icon("shield")
                     ui.label("Private workspace")
                 with ui.element("div").classes("chat-empty-mark"):
@@ -257,32 +260,58 @@ class ChatPanel:
                         ui.label(title).classes("suggestion-title")
                         ui.label(prompt).classes("suggestion-meta")
 
-    def _render_mode_strip(self) -> None:
-        if self.mode_strip is None:
-            return
-        self.mode_strip.clear()
-        self.mode_buttons = {}
-        with self.mode_strip:
+    def _build_mode_menu(self) -> None:
+        """Dropdown menu beside the mode toggle: actions + modes + library state."""
+        self.mode_menu = ui.menu().classes("mode-menu")
+        # Anchor the dropdown to its trigger instead of the chat surface.
+        self.mode_menu.props("target='[data-mode-toggle]'")
+        with self.mode_menu:
+            item = ui.menu_item(
+                "New conversation", on_click=self._clear_via_menu
+            ).classes("mode-menu-item")
+            with item:
+                ui.icon("add").classes("q-ml-auto")
+            ui.separator().classes("q-my-xs")
+            with ui.menu_item().classes("mode-menu-item mode-menu-item--info"):
+                with ui.element("div").classes("row items-center no-wrap"):
+                    ui.icon("lock").classes("text-caption q-ml-xs")
+                    ui.label("Local only").classes("text-caption")
+            ui.separator().classes("q-my-xs")
+            self.mode_menu_items: dict[str, ui.element] = {}
             for mode, meta in MODE_META.items():
                 async def handler(_event, selected=mode) -> None:
+                    self.mode_menu.close()
                     await self.change_mode(selected)
 
-                button = ui.element("button")
-                button.classes("mode-chip")
-                button.props(f'type=button aria-label="Switch to {meta["label"]} mode"')
-                button.on("click", handler)
-                with button:
-                    ui.icon(meta["icon"])
-                    ui.label(meta["label"])
-                self.mode_buttons[mode] = button
-        self._sync_mode_strip()
+                item = ui.menu_item(
+                    meta["label"], on_click=handler
+                ).classes("mode-menu-item")
+                with item:
+                    ui.icon(meta["icon"]).classes("q-ml-auto")
+                if mode == self.mode:
+                    item.classes(add="active")
+                self.mode_menu_items[mode] = item
+            ui.separator().classes("q-my-xs")
+            with ui.menu_item().classes("mode-menu-item mode-menu-item--info"):
+                with ui.element("div").classes("row items-center no-wrap"):
+                    ui.icon("folder").classes("text-caption q-ml-xs")
+                    self.library_label = ui.label("Library empty").classes(
+                        "text-caption"
+                    )
+        self._sync_mode_menu()
 
-    def _sync_mode_strip(self) -> None:
-        for mode, button in self.mode_buttons.items():
+    def _sync_mode_menu(self) -> None:
+        for mode, item in self.mode_menu_items.items():
             if mode == self.mode:
-                button.classes(add="active").props("aria-pressed=true")
+                item.classes(add="active")
             else:
-                button.classes(remove="active").props("aria-pressed=false")
+                item.classes(remove="active")
+        if self.mode_label is not None:
+            self.mode_label.set_text(MODE_META[self.mode]["label"])
+
+    async def _clear_via_menu(self) -> None:
+        self.mode_menu.close()
+        await self.clear()
 
     async def change_mode(self, mode: str) -> None:
         if self.busy:
@@ -305,23 +334,21 @@ class ChatPanel:
         meta = MODE_META[self.mode]
         if self.input is not None:
             self.input.props(f'placeholder="{meta["placeholder"]}"')
-        if self.mode_chip_text is not None:
-            self.mode_chip_text.set_text(meta["label"])
-        if self.mode_chip_icon is not None:
-            self.mode_chip_icon.set_name(meta["icon"])
+        if getattr(self, "composer_mode_label", None) is not None:
+            self.composer_mode_label.set_text(meta["label"])
+        if getattr(self, "composer_mode_icon", None) is not None:
+            self.composer_mode_icon.set_name(meta["icon"])
         if self.empty_copy is not None:
             self.empty_copy.set_text(meta["copy"])
 
     def _set_context_chip(self) -> None:
-        if self.context_chip_text is None:
+        if self.library_label is None:
             return
         if self.documents:
             suffix = f" · {self.chunks:,} chunks" if self.chunks else ""
-            self.context_chip_text.set_text(f"{self.documents} sources{suffix}")
-            self.context_chip.classes(remove="chip--amber", add="chip--green")
+            self.library_label.set_text(f"{self.documents} sources{suffix}")
         else:
-            self.context_chip_text.set_text("Library empty")
-            self.context_chip.classes(remove="chip--green", add="chip--amber")
+            self.library_label.set_text("Library empty")
 
     # --------------------------------------------------------------- startup
 
@@ -349,19 +376,19 @@ class ChatPanel:
         await self.send()
 
     def focus(self) -> None:
-        """Put the cursor in the message box (Ctrl+K fallback)."""
+        """Put the cursor in the message box."""
         try:
             self.input.run_method("focus")
         except Exception:  # pragma: no cover - element may be gone
             pass
 
     def set_mode(self, mode: str) -> None:
-        """Reflect a mode change made in the application header."""
+        """Reflect a mode change made elsewhere in the shell."""
         if mode not in MODE_META:
             return
         self.mode = mode
         self._set_composer_mode()
-        self._sync_mode_strip()
+        self._sync_mode_menu()
         self._render_suggestions()
 
     def set_library_context(self, documents: int, chunks: int) -> None:
@@ -449,21 +476,29 @@ class ChatPanel:
                         self._reply(text)
 
     def _copy_button(self, text: str | None = None) -> None:
-        """Copy-to-clipboard affordance under the assistant name.
-
-        Without ``text`` the button copies whatever the live answer currently
-        holds, which is what the streaming bubble needs.
-        """
         button = ui.button(icon="content_copy", on_click=lambda: None, color=None)
         button.classes("message-copy").props("flat round dense no-caps")
         button.tooltip("Copy reply")
+        button.props('aria-label="Copy reply"')
+
+        async def copy(payload: str) -> None:
+            try:
+                await ui.clipboard.write(payload)
+            except Exception as exc:  # noqa: BLE001 - clipboard can be blocked
+                ui.notify(f"Could not copy: {exc}", type="negative")
+                return
+            button.props("icon=check")
+            button.tooltip("Copied")
+            ui.notify("Reply copied to clipboard", type="positive")
+            ui.timer(1.6, lambda: button.props("icon=content_copy"), once=True)
+
         if text is None:
             button.on(
-                "click", lambda _event: ui.clipboard.write(self._copy_text["value"])
+                "click", lambda _event: copy(self._copy_text["value"])
             )
         else:
             button.on(
-                "click", lambda _event, payload=text: ui.clipboard.write(payload)
+                "click", lambda _event, payload=text: copy(payload)
             )
 
     def _begin_assistant(self) -> None:
@@ -558,7 +593,6 @@ class ChatPanel:
             ):
                 shown.add(path.name)
                 with self.tools_col:
-                    # Clicking opens the graph in a full-size dialog.
                     viewer = ui.dialog().props("position=center")
                     with viewer:
                         with ui.card().classes("graph-dialog"):
@@ -603,9 +637,6 @@ class ChatPanel:
                 ui.icon("description").classes("doc-links__icon")
                 for label, href, downloadable in links:
                     self._doc_links.add(href)
-                    # HTML is served inline so it opens in a tab; Word/PDF get
-                    # the ``download`` attribute so the browser saves them
-                    # instead of navigating away from the chat workspace.
                     link = ui.link(label, href, new_tab=True)
                     link.classes("doc-link")
                     if downloadable:
@@ -621,8 +652,6 @@ class ChatPanel:
         text = self.buffer.strip() or (result.text or "").strip()
         self.buffer = text or "*No content returned.*"
         self._copy_text["value"] = text
-        # A model may mention the generated artifact in its final answer even
-        # when the tool result was collapsed; surface the same download links.
         self._add_doc_links(text)
         if self.assistant_md is not None:
             self.assistant_md.set_content(render_reply(self.buffer))
@@ -660,7 +689,7 @@ class ChatPanel:
                     ui.icon("error")
                 with ui.element("div").classes("message-body"):
                     ui.label("System").classes("message-name")
-                    with ui.element("div").classes("message-bubble"):
+                    with ui.element("div").classes("message-bubble is-error"):
                         ui.label(message).classes("message-markdown")
 
     def _scroll_down(self) -> None:

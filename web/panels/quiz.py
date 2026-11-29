@@ -29,20 +29,14 @@ class QuizPanel:
         self._build()
 
     def _build(self) -> None:
-        header = PageHeader(
+        # Global refresh lives in the shell — panel header stays clean.
+        PageHeader(
             "Active recall",
             "Practice workspace",
             "Generate questions grounded in your own material, answer one at a "
             "time, and let SM-2 schedule the next review at the right moment.",
             icon="quiz",
         )
-        with header.actions:
-            action_button(
-                "Refresh stats",
-                icon="refresh",
-                on_click=self.refresh,
-                variant="ghost",
-            )
 
         with ui.element("div").classes("metric-grid"):
             self.items_metric = MetricCard(
@@ -148,11 +142,19 @@ class QuizPanel:
                         on_click=self.abandon,
                         color=None,
                     ).classes("btn-ghost topbar-icon").props(
-                        "flat round no-caps"
+                        "flat round no-caps aria-label=Close quiz"
                     ).tooltip("Close quiz")
 
-                self.question = ui.label("").classes("quiz-question")
-                self.choices = ui.radio({}, value=None).classes("quiz-choices")
+                self.question = (
+                    ui.label("")
+                    .classes("quiz-question")
+                    .props("aria-live=polite")
+                )
+                self.choices = (
+                    ui.radio({}, value=None)
+                    .classes("quiz-choices")
+                    .props("aria-label=Answer options")
+                )
                 with ui.element("div").classes("quiz-actions"):
                     self.submit_btn = action_button(
                         "Submit answer",
@@ -209,9 +211,7 @@ class QuizPanel:
         with ui.element("div").style(
             "display:flex;align-items:flex-start;gap:10px"
         ):
-            with ui.element("span").classes("week-marker").style(
-                "border-radius:50%;font-size:8px"
-            ):
+            with ui.element("span").classes("week-marker"):
                 ui.label(number)
             with ui.element("div"):
                 ui.label(title).classes("suggestion-title")
@@ -338,6 +338,9 @@ class QuizPanel:
         }
         self.choices.options = options
         self.choices.value = None
+        self.choices.props(
+            f'aria-label="{item.question.replace(chr(34), chr(39))}"'
+        )
         self.choices.update()
         self.choices.enable()
         self.feedback_wrap.set_visibility(False)

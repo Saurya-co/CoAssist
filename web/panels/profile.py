@@ -10,8 +10,8 @@ from web.bridge import SessionHost
 from web.components import (
     MetricCard,
     PageHeader,
-    action_button,
     empty_state,
+    info_row,
     section_heading,
 )
 from web.formatting import render_inline, render_reply
@@ -25,20 +25,14 @@ class ProfilePanel:
         self._build()
 
     def _build(self) -> None:
-        header = PageHeader(
+        # Global refresh lives in the shell — no panel-level duplicate.
+        PageHeader(
             "Learning signal",
             "Progress",
             "Mastery is updated after every answer, so this page reflects what "
             "you have actually demonstrated — not how much you have read.",
             icon="insights",
         )
-        with header.actions:
-            action_button(
-                "Refresh",
-                icon="refresh",
-                on_click=self.refresh,
-                variant="ghost",
-            )
 
         with ui.element("div").classes("metric-grid"):
             self.accuracy_metric = MetricCard(
@@ -95,32 +89,21 @@ class ProfilePanel:
                 with ui.element("section").classes("surface-card"):
                     section_heading("How mastery moves")
                     with ui.element("div").classes("stack").style("gap:10px"):
-                        self._explain(
+                        info_row(
                             "trending_up",
                             "Exponential moving average",
                             "Each result nudges mastery with 30% of the new evidence.",
                         )
-                        self._explain(
+                        info_row(
                             "event_repeat",
                             "SM-2 scheduling",
                             "Correct recall pushes the next review further out.",
                         )
-                        self._explain(
+                        info_row(
                             "verified",
                             "Grounded attempts",
                             "Only questions with verified citations affect your profile.",
                         )
-
-    @staticmethod
-    def _explain(icon: str, title: str, copy: str) -> None:
-        with ui.element("div").style(
-            "display:flex;align-items:flex-start;gap:10px"
-        ):
-            with ui.element("span").classes("suggestion-icon"):
-                ui.icon(icon)
-            with ui.element("div"):
-                ui.label(title).classes("suggestion-title")
-                ui.label(copy).classes("helper-text").style("margin-top:2px")
 
     # ------------------------------------------------------------------ data
 

@@ -13,6 +13,7 @@ from web.components import (
     PageHeader,
     action_button,
     empty_state,
+    info_row,
     section_heading,
 )
 
@@ -38,26 +39,14 @@ class LibraryPanel:
         self._build()
 
     def _build(self) -> None:
-        header = PageHeader(
+        # No per-panel Refresh — the shell owns the single global refresh.
+        PageHeader(
             "Knowledge base",
             "Study library",
             "Bring your own textbooks and notes. Everything is parsed, chunked "
             "and embedded locally; only the most relevant passages ever reach a model.",
             icon="menu_book",
         )
-        with header.actions:
-            action_button(
-                "Reindex",
-                icon="restart_alt",
-                on_click=self.reindex,
-                variant="secondary",
-            )
-            action_button(
-                "Refresh",
-                icon="refresh",
-                on_click=self.refresh,
-                variant="ghost",
-            )
 
         with ui.element("div").classes("metric-grid"):
             self.docs_metric = MetricCard(
@@ -129,8 +118,18 @@ class LibraryPanel:
                             columns=DOC_COLUMNS,
                             rows=[],
                             row_key="title",
+                            selection="single",
                             pagination=8,
+                            on_select=self._on_select,
                         ).classes("data-table")
+                    with ui.element("div").style("margin-top:12px"):
+                        self.remove_btn = action_button(
+                            "Remove selected",
+                            icon="delete",
+                            on_click=self.remove_document,
+                            variant="danger",
+                        )
+                        self.remove_btn.disable()
                     self.empty_wrap = ui.element("div").set_visibility(False)
                     with self.empty_wrap:
                         empty_state(
@@ -159,20 +158,28 @@ class LibraryPanel:
                     with ui.element("div").classes("stack").style(
                         "gap:10px;margin-top:16px"
                     ):
-                        self._principle(
+                        info_row(
                             "storage",
                             "Local parsing",
                             "PDF text, chunks and vectors stay in data/study.db.",
                         )
-                        self._principle(
+                        info_row(
                             "filter_alt",
                             "Top-k context",
                             "Only the strongest few passages are sent per question.",
                         )
-                        self._principle(
+                        info_row(
                             "fact_check",
                             "Citation verifier",
                             "Fabricated page references fail and trigger one escalation.",
+                        )
+                    # Reindex is unique to this panel — primary action lives here.
+                    with ui.element("div").style("margin-top:16px"):
+                        action_button(
+                            "Reindex library",
+                            icon="restart_alt",
+                            on_click=self.reindex,
+                            variant="secondary",
                         )
 
                 with ui.element("section").classes("surface-card"):
@@ -192,17 +199,6 @@ class LibraryPanel:
                     ).classes("helper-text").style("margin-top:13px")
 
     @staticmethod
-    def _principle(icon: str, title: str, copy: str) -> None:
-        with ui.element("div").style(
-            "display:flex;align-items:flex-start;gap:10px"
-        ):
-            with ui.element("span").classes("suggestion-icon"):
-                ui.icon(icon)
-            with ui.element("div"):
-                ui.label(title).classes("suggestion-title")
-                ui.label(copy).classes("helper-text").style("margin-top:2px")
-
-    @staticmethod
     def _health_row(label: str, value: str) -> ui.label:
         with ui.element("div").style(
             "display:flex;align-items:center;justify-content:space-between;gap:10px;"
@@ -213,6 +209,13 @@ class LibraryPanel:
         return result
 
     # ------------------------------------------------------------------ data
+
+    def _on_select(self, _event) -> None:
+        """Keep the destructive action in step with the table selection."""
+        if self.table.selected:
+            self.remove_btn.enable()
+        else:
+            self.remove_btn.disable()
 
     async def refresh(self) -> None:
         try:
@@ -228,12 +231,14 @@ class LibraryPanel:
                 "pages": doc["pages"],
                 "chunks": doc["chunk_count"],
                 "path": doc["path"],
+                "doc_id": doc["id"],
             }
             for doc in docs
         ]
         self.table.update()
         self.table_wrap.set_visibility(bool(docs))
         self.empty_wrap.set_visibility(not docs)
+        self.remove_btn.enable() if self.table.selected else self.remove_btn.disable()
 
         total_pages = sum(int(doc["pages"]) for doc in docs)
         doc_word = "document" if stats["documents"] == 1 else "documents"
@@ -368,6 +373,27 @@ class LibraryPanel:
             )
             self.path.value = ""
             self.force.value = False
+        await self.refresh()
+
+    async def remove_document(self) -> None:
+        selected = list(self.table.selected)
+        if not selected:
+            ui.notify("Select a document in the list first", type="warning")
+            return
+        doc_id = int(selected[0]["doc_id"])
+        try:
+            removed = await self.host.call("remove_document", doc_id)
+        except SessionError as exc:
+            ui.notify(str(exc), type="negative")
+            self.table.selected = []
+            self.table.update()
+            self.remove_btn.disable()
+            return
+        except Exception as exc:  # noqa: BLE001 - show it, do not crash the page
+            ui.notify(f"Remove failed: {exc}", type="negative")
+            return
+        ui.notify(f"Removed {removed['title']} from the library", type="positive")
+        self.table.selected = []
         await self.refresh()
 
     async def reindex(self) -> None:

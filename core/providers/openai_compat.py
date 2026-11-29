@@ -24,6 +24,7 @@ from .base import (
     ProviderError,
     RateInfo,
     RateLimitError,
+    RequestTooLargeError,
     TextDelta,
     ToolCall,
     ToolCallsDone,
@@ -91,11 +92,15 @@ class OpenAICompatProvider(Provider):
         if status == 429:
             retry = parse_rate_headers(headers).retry_after
             raise RateLimitError(
-                f"{self.name}: rate limited (429). {body[:200]}", retry_after=retry
+                f"{self.name}: rate limited (429). {body[:400]}", retry_after=retry
             )
+        if status == 413:
+            # Groq rejects a single request over the ITPM ceiling with 413
+            # ("Request too large ... Requested 11768, Limit 7000").
+            raise RequestTooLargeError(f"{self.name}: request too large (413). {body[:400]}")
         if status in (401, 403):
-            raise AuthError(f"{self.name}: auth failed ({status}). {body[:200]}")
-        raise ProviderError(f"{self.name}: HTTP {status}. {body[:300]}")
+            raise AuthError(f"{self.name}: auth failed ({status}). {body[:400]}")
+        raise ProviderError(f"{self.name}: HTTP {status}. {body[:400]}")
 
     def stream_turn(
         self,
