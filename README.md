@@ -7,10 +7,6 @@ quizzes, and spaced-repetition revision.
 
 Efficiency is measured in **quota, tokens, and latency** — not dollars.
 
-## Status
-
-✅ **M5 complete** (2026-11-29) — eval suite, regression gate, tuning. 🚧 **M6 in progress** — integrations: web search/fetch, literature search, MCP client, git/GitHub tools, Ollama local tier, transcribe + LaTeX OCR (see docs/ROADMAP.md M6, docs/INTEGRATIONS.md).
-
 ## Quickstart
 
 Requires [uv](https://docs.astral.sh/uv/). Uses the **system Python** (3.14 here;
