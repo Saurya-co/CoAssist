@@ -1,152 +1,212 @@
-# Agentic AI — General Assistant + UG Electrical Engineering Study Companion
+# CoAssist
 
-**Free-first, open-source, $0 operating cost.** A single well-built agent that answers
-questions, reads/writes files, runs code, and searches — plus a specialized EE study
-companion grounded in *your own* textbooks, with verified solutions, Socratic tutoring,
-quizzes, and spaced-repetition revision.
+**A free-first, open-source agentic AI assistant and undergraduate Electrical Engineering study companion — engineered for `$0` operating cost.**
 
-Efficiency is measured in **quota, tokens, and latency** — not dollars.
+[](https://www.python.org/)
+[License: MIT](https://www.google.com/search?q=https://github.com/Saurya-co/CoAssist/blob/master/LICENSE)
+[](#free-first-routing--0-guard)
+[](https://docs.astral.sh/uv/)
+[](https://nicegui.io/)
 
-## Quickstart
+[Features](#key-features) • [Architecture](#architecture) • [Quick Start](#quick-start) • [Usage & Modes](#usage--study-modes) • [CLI Reference](#cli-command-reference) • [Project Structure](#project-structure)
 
-Requires [uv](https://docs.astral.sh/uv/). Uses the **system Python** (3.14 here;
-Smart App Control on this machine blocks uv-downloaded interpreters — see
-[DECISIONS #002](docs/DECISIONS.md)).
+---
+
+## Why CoAssist?
+
+Most AI assistants either burn through paid API credits or lock you into a single model provider. **CoAssist** is built around a single constraint: **zero dollars spent**. Instead of optimizing for billing tiers, it optimizes for **quota, tokens, and latency**—while pairing a general-purpose agentic assistant with a deterministic Electrical Engineering (EE) toolchain and a local-first textbook RAG engine.
+
+- **Hard `$0` Guard:** `app.allow_paid: false` in `config.yaml` blocks paid API calls at the router level.
+- **Verified EE Math, Not Hallucinations:** Circuit equations, nodal analysis, transient simulations, and phasor math are computed deterministically with **SymPy**, **Pint**, and **RK4**, then plotted with **Matplotlib**.
+- **Textbooks Stay on Your Machine:** PDFs, lecture transcripts, audio/video recordings, and images are parsed and embedded locally on CPU. Only the top-$k$ relevant passages are ever sent to an LLM.
+
+---
+
+## Key Features
+
+### Free-First Routing & `$0` Guard
+- **Quota-Aware Multi-Provider Scheduler:** Routes requests across free tiers (`openrouter`, `groq`, `gemini` by default, with optional backups like Mistral, Cerebras, SambaNova, and GitHub Models) using RPM safety margins, cooldown tracking, latency ranking, and automatic failover.
+- **Strict Free-Only Enforcement:** OpenRouter is restricted to `:free` model variants, and `allow_paid: false` prevents accidental spend.
+- **Zero-Key Local Fallback:** Seamlessly falls back to a local **Ollama** instance (`http://127.0.0.1:11434`) with no API keys required.
+- **Exact & Semantic Caching:** Replays identical or semantically similar queries (threshold `0.75`) from local cache with zero API calls.
+
+### Electrical Engineering Toolchain
+| Tool | Capabilities |
+| :--- | :--- |
+| **`phasor_tool`** | Phasor arithmetic, RLC impedance, complex power, power factor correction, resonance, dB conversions, and three-phase calculations |
+| **`circuit_tool`** | Voltage/current dividers, Thévenin/Norton equivalents, RC step response, exact SymPy nodal analysis, and superposition |
+| **`circuit_sim`** | RK4 transient simulation (RC/RL/RLC) with error reporting against closed-form analytical solutions |
+| **`plotter`** | Generates PNG waveforms, Bode diagrams, and phasor diagrams saved directly to `workspace/plots/` |
+| **`doc_tool`** | Exports formatted HTML solutions and reports to Word (`.docx`) and PDF, linked directly in chat |
+
+### Local-First Study Companion (RAG + Spaced Repetition)
+- **Local Ingestion (`study.ingest`):** Parses PDFs with **PyMuPDF**, chunks by exact page, and embeds on CPU using `all-MiniLM-L6-v2` (with a hashing fallback). Supports PDFs, text transcripts, audio/video recordings, and images.
+- **Hybrid Local Index:** Stores vectors and full-text search in local SQLite (`data/study.db` via `sqlite-vec` + `FTS5`). Only the top-$k$ passages (default `4`) are sent to the model.
+- **Four Purpose-Built Modes:**
+  - `solve` — Step-by-step worked solutions backed by verified tool math and `[Book p.N]` citations.
+  - `tutor` — Socratic tutoring with escalating hints instead of immediate spoilers.
+  - `quiz` — Grounded MCQs with automated grading and **SM-2 spaced-repetition** scheduling.
+  - `plan` — Generates weekly study schedules from a syllabus and adapts to weak topics.
+
+### Dual Front Ends (Desktop App & CLI)
+Both interfaces share the same session service (`app/session.py`) and local SQLite state:
+- **Desktop App (`web.main`):** Powered by **NiceGUI + `pywebview`** with 6 dedicated panels (**Chat**, **Library**, **Quiz**, **Plan**, **Progress**, **System**), `Ctrl+1..6` panel shortcuts, `Ctrl+K` command palette, vendored **KaTeX** for crisp LaTeX math rendering, and XSS sanitization.
+- **Rich Terminal CLI (`cli.main`):** Fast, keyboard-driven workflow with slash commands for switching modes, inspecting quota/latency, and managing ingested books.
+
+### Web Search & MCP Support
+- **Multi-Engine Search Cascade:** Queries `ddgs` (DuckDuckGo) → `searxng` (public instances) → `brave` → `tavily` with 6-hour SQLite response caching in `data/web.db`.
+- **Model Context Protocol (`mcp`):** Connect external tools and data sources via `stdio` or `http` MCP servers.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart TB
+    subgraph UI["Front Ends (Shared Session Layer: app/session.py)"]
+        Desktop["Desktop App (NiceGUI + pywebview)"]
+        CLI["Terminal CLI (Rich)"]
+    end
+
+    subgraph Router["Free-First Core (core/)"]
+        Cache["Exact & Semantic Cache (threshold 0.75)"]
+        Scheduler["Quota-Aware Router (allow_paid: false)"]
+        Providers["OpenRouter (:free) / Groq / Gemini / Ollama"]
+    end
+
+    subgraph Capabilities["Domain & Knowledge Engines"]
+        EE["EE Toolchain (SymPy, Pint, RK4, Matplotlib)"]
+        RAG["Study RAG (PyMuPDF + MiniLM + sqlite-vec/FTS5)"]
+        Web["Web Search (DDGS -> SearxNG -> Brave -> Tavily) + MCP"]
+    end
+
+    Desktop --> Cache
+    CLI --> Cache
+    Cache -->|"Cache Miss"| Scheduler
+    Scheduler --> Providers
+    Scheduler <--> EE
+    Scheduler <--> RAG
+    Scheduler <--> Web
+```
+
+---
+
+## Quick Start
+
+### Prerequisites
+- **Python 3.12+**
+- **[uv](https://docs.astral.sh/uv/)** package manager
+
+### 1. Clone & Install
+
+```bash
+git clone https://github.com/Saurya-co/CoAssist.git
+cd CoAssist
+uv sync
+```
+
+> **Windows Note (Smart App Control):** `pyproject.toml` uses your system Python interpreter because Windows Smart App Control can block `uv`-downloaded Python binaries. Ensure Python 3.12+ is installed on your `PATH`.
+
+### 2. Configure Environment
+
+Copy the example environment file:
+
+```bash
+# macOS / Linux
+cp .env.example .env
+```
 
 ```powershell
-# 1. Install (creates .venv from the system interpreter)
-uv sync
-
-# 2. Add at least ONE free API key
+# Windows PowerShell
 Copy-Item .env.example .env
-#    edit .env — recommended first key: OpenRouter (https://openrouter.ai/keys)
-#    ...or add NO key at all: run Ollama locally (http://127.0.0.1:11434)
-#    and the agent falls back to it (tier 3 "local", DECISIONS #018).
+```
 
-# 3. Chat
-uv run python -m cli.main
+Add **at least one** free API key to `.env` (recommended: `OPENROUTER_API_KEY`):
+- **Primary free tiers:** `OPENROUTER_API_KEY`, `GEMINI_API_KEY`, `GROQ_API_KEY`
+- **Optional free backups:** `MISTRAL_API_KEY`, `CEREBRAS_API_KEY`, `SAMBANOVA_API_KEY`, `GITHUB_TOKEN`
+- **Optional search keys:** `BRAVE_SEARCH_API_KEY`, `TAVILY_API_KEY` (DuckDuckGo & SearxNG work with no key)
 
-# 3b. Desktop app (same features, native window)
+**Running 100% offline?** Leave all API keys empty and run **Ollama** locally at `http://127.0.0.1:11434`.
+
+### 3. Launch CoAssist
+
+**Desktop App:**
+```bash
 uv run python -m web.main
+```
+*(Or `uv run agentic-web`. Set `AGENTIC_WEB_BROWSER=1` to open in your default web browser at `127.0.0.1` instead of a native window.)*
 
-# 4. Study companion (optional) — ingest your own PDFs, text transcripts,
-#    audio/video or images, then /mode solve
-uv run python -m study.ingest "C:\books\circuits.pdf"
-uv run python -m study.ingest "C:\recordings\lecture.mp3"
+**CLI Assistant:**
+```bash
+uv run python -m cli.main
+```
+*(Or `uv run agentic` on systems without Smart App Control.)*
+
+**Ingest Study Materials:**
+```bash
+uv run python -m study.ingest "path/to/circuits.pdf"
+```
+*(Or run `/ingest <file>` directly inside the CLI.)*
+
+---
+
+## Usage & Study Modes
+
+Switch modes anytime from the Desktop UI or via `/mode` in the CLI:
+
+1. **`/mode solve`** — Ask an EE or general technical question. CoAssist runs deterministic circuit/phasor checks, generates plots if helpful, and cites ingested textbook pages (`[Book p.N]`).
+2. **`/mode tutor`** — Work through a problem interactively with Socratic prompts and progressive hints.
+3. **`/mode quiz`** — Generate grounded multiple-choice questions on a topic (`/quiz <topic>`), get graded feedback, and review due cards with SM-2 spaced repetition (`/quiz stats`).
+4. **`/mode plan`** — Ingest a syllabus (`/plan <file>`) to build a weekly study schedule, then inspect or adapt it (`/plan show`, `/plan adapt`) as weak areas emerge.
+
+---
+
+## CLI Command Reference
+
+| Command | Description |
+| :--- | :--- |
+| `/mode solve\|tutor\|quiz\|plan` | Switch the active assistant/study mode |
+| `/ingest <file>` | Parse, chunk, and index a PDF, transcript, recording, or image locally |
+| `/docs` | List all locally indexed study documents |
+| `/reindex` | Rebuild local vector and FTS5 indexes |
+| `/quiz <topic>` / `/quiz stats` | Start a grounded quiz or view SM-2 spaced-repetition stats |
+| `/plan <file>` / `/plan show\|adapt` | Create, view, or adapt a weekly study plan from a syllabus |
+| `/status` / `/cost` | Inspect provider health, rate-limit cooldowns, tokens, and `$0` usage |
+| `/keys` / `/model` | Check configured API keys and active/fallback models |
+| `/tools` / `/mcp` | List available built-in tools and connected MCP servers |
+| `/profile` / `/help` / `/exit` | View user profile settings, show help, or exit the CLI |
+
+---
+
+## Project Structure
+
+```text
+CoAssist/
+├── app/            # Shared session layer (app/session.py) used by CLI & Desktop
+├── cli/            # Rich terminal interface and slash-command handlers
+├── core/           # Quota-aware provider router, $0 guard, exact/semantic cache
+├── docs/           # Documentation and reference notes
+├── ee/             # EE toolchain (phasors, SymPy circuits, RK4 sim, plotter, docx/pdf export)
+├── eval/           # Evaluation suites and benchmarks
+├── study/          # Local RAG ingestion, sqlite-vec/FTS5 retrieval, quiz/SM-2, study planner
+├── web/            # NiceGUI + pywebview desktop app, KaTeX assets, XSS sanitization
+├── config.yaml     # Provider priorities, $0 guard (allow_paid: false), cache & search config
+├── pyproject.toml  # Project metadata, dependencies, and script entry points
+└── .env.example    # Template for optional free-tier API keys
 ```
 
-(`uv run agentic` also works on machines without Smart App Control.)
+---
 
-In the CLI: `/ingest <file>` (also `/docs`, `/reindex`), `/mode solve|tutor|quiz|plan`,
-`/quiz <topic>`, `/quiz stats`, `/plan <file>`, `/plan show|adapt`, `/profile`,
-`/cost` (session efficiency: tokens, latency, cache hit rate, $0),
-`/status` (quota ledger + study state), `/keys`, `/model`, `/tools`, `/mcp`,
-`/help`, `/exit`.
+## Tech Stack
 
-## Desktop app
+- **Runtime & Packaging:** Python 3.12+, `uv`, `hatchling`
+- **Desktop & Terminal UI:** `nicegui`, `pywebview`, `rich`, vendored `KaTeX`
+- **EE & Scientific Computing:** `sympy`, `pint`, `matplotlib`
+- **Local RAG & Storage:** `pymupdf`, `sentence-transformers` (`all-MiniLM-L6-v2`), `sqlite-vec`, SQLite `FTS5`
+- **Networking, Search & Protocols:** `httpx`, `ddgs`, `mcp`
 
-`uv run python -m web.main` opens the same application in a native window
-(NiceGUI + pywebview). Both front ends drive the identical service layer in
-`app/session.py`, so behaviour and state are shared — the window is just another
-view over the same local SQLite files.
-
-| Panel | What it does |
-|---|---|
-| Chat | streaming answers, tool-call chips, inline plots, cache/verification notes |
-| Library | drag-and-drop PDF ingest, document table, re-embed (`/force` is a switch) |
-| Quiz | generate grounded items for a topic, answer them, SM-2 reviews due |
-| Plan | build a schedule from a syllabus (txt/md/pdf), adapt to weak topics |
-| Progress | per-topic mastery bars, weak topics, quiz accuracy |
-| System | quota ledger, session cost report, keys, model switcher, tool list |
-
-Replies are rendered as documents, not raw text: markdown (headings, lists,
-tables, code, quotes), and LaTeX equations typeset with a **vendored KaTeX**
-(`web/static/katex/`) so maths works with no network. The renderer in
-`web/formatting.py` also repairs the syntax models actually emit — `.` bullets
-become real lists, lost backslashes and unbalanced braces are fixed, and
-`$…$` / `$$…$$` / `\[…\]` / `\begin{align}…` all typeset (inline or as a
-centred block). Code samples are left literal, and script tags, event handlers
-and `javascript:` URLs are stripped before anything reaches the page.
-
-Shortcuts: `Ctrl+1…6` switch panel, `Ctrl+K` opens the command palette
-(search panels, study modes and actions), `Enter` sends a chat message
-(`Shift+Enter` for a newline), and the sidebar footer toggles the theme.
-Panels are deep-linkable — `?panel=Quiz` opens the quiz workspace directly.
-The sidebar collapses on desktop and becomes an overlay on narrow windows.
-
-Set `AGENTIC_WEB_BROWSER=1` to open the same UI in a normal browser tab instead of
-a native window (handy for debugging). Either way the server listens on
-`127.0.0.1` only and all data stays local.
-
-Run-from-source is required on this machine: Smart App Control blocks unsigned
-and uv-downloaded binaries, so there is no packaged `.exe` ([DECISIONS #005](docs/DECISIONS.md)).
-
-## EE toolchain
-
-The agent never does circuit arithmetic by hand — four typed tools compute every
-number and the model explains the result:
-
-| Tool | Does |
-|---|---|
-| `phasor_tool` | phasors, RLC impedance, complex power, PF correction, resonance, dB, three-phase |
-| `circuit_tool` | dividers, Thevenin/Norton, RC step, exact SymPy nodal solve, superposition |
-| `circuit_sim` | RK4 transient simulation (RC/RL/RLC) reporting the error vs. the closed form |
-| `plotter` | PNG waveforms, Bode diagrams, phasor diagrams → `workspace/plots/` |
-| `doc_tool` | HTML documents → Word (`.docx`) and PDF exports, linked from the chat |
-
-## Study companion
-
-- PDFs are parsed locally (PyMuPDF), chunked page-exactly, embedded locally on CPU
-  with `all-MiniLM-L6-v2` (one ~90 MB download, then offline), and indexed in
-  `data/study.db` (sqlite-vec + FTS5).
-- Study answers **must cite** retrieved passages as `[Book p.N]`; the app verifies
-  every citation against what was actually retrieved and escalates once on failure.
-- `/mode solve` gives verified worked solutions; `/mode tutor` is Socratic with
-  escalating hints. `/mode general` returns to normal assistant behavior.
-- `/quiz <topic>` generates multiple-choice questions grounded in your PDFs, grades
-  you interactively, and schedules the next review with **SM-2** spaced repetition.
-- `/plan <syllabus.txt>` turns a syllabus into a spaced weekly schedule;
-  `/plan adapt` re-plans around the topics you are weakest at (`/profile`).
-- Only the top-k (default 4) relevant passages are ever sent to an API. Original
-  PDFs never leave the machine.
-
-## The $0 guarantee
-
-- `config.yaml → app.allow_paid: false` is a **hard guard**: paid models are rejected
-  at the adapter layer, not just discouraged in prompts.
-- OpenRouter requests are restricted to `:free` model variants.
-- All data (memory, quota ledger, cache, study index) stays local in SQLite.
-- Embeddings run locally on CPU (sentence-transformers MiniLM or the zero-dependency
-  hashing fallback) — no paid embedding API, no upload of source PDFs.
-
-## Docs
-
-| Doc | Contents |
-|---|---|
-| [VISION](docs/VISION.md) | Mission, core principles, the complete spec |
-| [ARCHITECTURE](docs/ARCHITECTURE.md) | System design, agent loop, component map |
-| [ROADMAP](docs/ROADMAP.md) | Milestones M0–M6, each ends runnable |
-| [PROVIDERS](docs/PROVIDERS.md) | Free-tier pool, signup links, quota notes |
-| [DECISIONS](docs/DECISIONS.md) | Architecture decision records |
-| [INTEGRATIONS](docs/INTEGRATIONS.md) | M6 research: verified free tiers for web search, literature search, MCP, local AI and EE stack |
-
-## Repo layout
-
-```
-agentic_ai/
-├── config.yaml            # providers, models, quotas, budgets, $0 guard
-├── .env.example           # key names only, never real keys
-├── core/                  # config, providers/, scheduler, agent loop, tools/, memory
-├── study/                 # PDF ingestion, hybrid RAG, citations, tutor/solve/quiz/plan
-├── ee/                    # phasor, circuit analysis, RK4 simulator, matplotlib plots
-├── app/                   # UI-agnostic service layer (Session) — no printing, no UI imports
-├── cli/                   # rich terminal interface (thin renderer over app/)
-├── web/                   # NiceGUI desktop app (panels/, thread bridge)
-├── eval/                  # smoke tests, scheduler tuner + benchmark suite (M5)
-├── data/                  # local SQLite (memory, quotas, cache) — gitignored
-└── workspace/             # agent sandbox for files + code exec — gitignored
-```
+---
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+Released under the [MIT License](https://www.google.com/search?q=https://github.com/Saurya-co/CoAssist/blob/master/LICENSE).
